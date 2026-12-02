@@ -33,6 +33,34 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
+// =====================================================================================
+// SqrtKeypointVioEstimator 的实现 —— Basalt 后端 1700 行核心
+// -------------------------------------------------------------------------------------
+//   最大、最密、最关键的文件。接口说明在 .h，这里是实现。
+//
+//   阅读顺序建议：
+//     1. 构造函数 (~L58)              — 读参数、启动 processing_thread
+//     2. initialize (~L199/221)       — 两种启动模式
+//     3. addIMUToQueue/addVisionToQueue (L372/377) — 入口队列 push
+//     4. measure() (L399, ~280行)     — 每帧核心流程 ★ 重点
+//     5. optimize() (L1213, ~450行)   — LM 求解主循环 ★★ 核心的核心
+//     6. marginalize() (L716, ~500行) — FEJ 边缘化 ★
+//     7. optimize_and_marg (L1664)    — 串起 optimize + marg
+//     8. checkNullspace/checkEigenvalues (L692/697) — 调试辅助，正常不触发
+//
+//   关键不变量：
+//     - frame_states.size() ≤ max_states + 1 (滑窗状态数)
+//     - frame_poses.size()  ≤ max_kfs       (关键帧 pose 数)
+//     - 每次 measure 后 take_kf 决定是否把当前帧升级成 kf
+//     - marg_data (L, b) 永远是 sqrt-form 信息矩阵，不构造 H = L^T L
+//     - FEJ: marg prior 的 Jacobian 用 _lin 后缀的"固定线性化点"算（见 marg_helper.cpp）
+//
+//   数值技巧（见 reference_basalt_fp32_numerical_tricks.md）：
+//     * √BA   : 不构造 H，直接在 J 上 QR 消 landmark
+//     * FEJ   : marg prior 固定线性化点，保持可观测性
+//     * 逆深度: landmark 用 1/Z 参数化（见 LandmarkDatabase）
+// =====================================================================================
+
 #include <basalt/vi_estimator/marg_helper.h>
 #include <basalt/vi_estimator/sqrt_keypoint_vio.h>
 
@@ -126,6 +154,9 @@ void SqrtKeypointVioEstimator<Scalar>::takeLongTermKeyframe() {
   take_ltkf = true;
 }
 
+// 软复位：丢弃当前滑窗/landmark/marg prior，等下一帧视觉数据重新 initialize。
+//   触发源：measure() 失败、外部 scheduleResetState()、initial_align 后回到未初始化态。
+//   注意：队列不清（video/imu 继续进），所以必须拿到一拍 IMU 来对齐时间轴；拿不到就 return true 让外层退出。
 template <class Scalar>
 bool SqrtKeypointVioEstimator<Scalar>::resetState(typename IntegratedImuMeasurement<Scalar>::Ptr& meas) {
   meas = nullptr;
@@ -217,6 +248,12 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(int64_t t_ns, const Sophus::S
   initialize(bg, ba);
 }
 
+// 零初值版 initialize：起一个 processing_thread 消费 vision/imu 队列。
+//        这个 lambda 就是 **后端处理线程的主体**：
+//          1. 阻塞 pop vision_data_queue 拿一帧光流结果
+//          2. 累积 IMU 预积分到这一帧时刻
+//          3. 调 measure() 跑完整的 VIO 流水线
+//        收到 nullptr (sentinel) 退出。schedule_reset 为 true 时先 resetState。
 template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, const Eigen::Vector3d& ba_) {
   Vec3 bg_init = bg_.cast<Scalar>();
@@ -368,6 +405,10 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, c
   processing_thread = std::make_shared<std::thread>(proc_func);
 }
 
+// 外部喂数据入口（线程安全，tbb concurrent queue）
+//   - addIMUToQueue : 由 IMU 线程调用（vio.cpp::feed_imu_thread 或 ROS 回调）。始终 double 精度进入。
+//   - addVisionToQueue: 由前端 OpticalFlow 调用 (opt_flow->output_queue = &vio->vision_data_queue)。
+//   消费侧：processing_thread 里的 proc_func 通过 popFromImuDataQueue / vision_data_queue.pop 取出。
 template <class Scalar_>
 void SqrtKeypointVioEstimator<Scalar_>::addIMUToQueue(const ImuData<double>::Ptr& data) {
   imu_data_queue.emplace(data);
@@ -395,6 +436,16 @@ typename ImuData<Scalar_>::Ptr SqrtKeypointVioEstimator<Scalar_>::popFromImuData
   }
 }
 
+// ★ 每帧核心流程 ★（~280 行）
+//        这个函数是"每来一帧图像/IMU 对，后端做的全部事情"。调用顺序：
+//          1. 用 IMU 预积分预测当前帧的 state（T_w_i / v / bias）→ frame_states
+//          2. 把前端追踪到的 observation 挂到 LandmarkDatabase 里对应的 landmark
+//          3. 对未追踪到 host kf 的 obs，尝试 triangulate 补 landmark
+//          4. 判断是否升级成关键帧（kf 判据：追踪点数比例、位移、旋转角等）
+//          5. 调 optimize_and_marg() 跑 LM + 边缘化
+//          6. 把当前 pose push 到 out_state_queue（给外部 UI/consumer）
+//
+//        返回 false 表示 pipeline 要终止（sentinel 或失败）。
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& opt_flow_meas,
                                                 const typename IntegratedImuMeasurement<Scalar>::Ptr& meas) {
@@ -688,6 +739,11 @@ void SqrtKeypointVioEstimator<Scalar_>::logMargNullspace() {
   stats_sums_.add("marg_ev", checkMargEigenvalues());
 }
 
+// 调试辅助：验证边缘化先验是否保留了应有的 gauge freedom (不可观方向)。
+//   VIO 的 4 维零空间 = 全局 xyz 平移 + yaw（重力使 roll/pitch 可观）。
+//   - checkMargNullspace : 在构造的 "单位零空间扰动" 上评估 marg_data 的能量，应接近 0。
+//   - checkMargEigenvalues: 直接算 marg Hessian 最小特征值，诊断 FEJ 是否把零空间锁对了。
+//   二者都写进 stats_sums_，调参/回归时看曲线，不参与优化本身。
 template <class Scalar_>
 Eigen::VectorXd SqrtKeypointVioEstimator<Scalar_>::checkMargNullspace() const {
   return checkNullspace(nullspace_marg_data, frame_states, frame_poses, config.vio_debug);
@@ -712,6 +768,22 @@ bool SqrtKeypointVioEstimator<Scalar>::show_uimat(UIMAT m) const {
   return res;
 }
 
+// ★ 边缘化（~500 行）
+//        滑窗溢出时把老的 frame_states / frame_poses 从活跃变量移到 marg prior。
+//        不丢信息：被 marg 的状态的残差贡献被累积到 marg_data (L, b, sqrt-form)。
+//        FEJ 关键：哪些变量参与 marg prior 的 Jacobian 计算？必须用它们**第一次被 marg 时**
+//        的估计值作线性化点，不能用当前迭代值 —— 否则污染不可观测方向（见 marg_helper.cpp）。
+//
+//        具体步骤：
+//          1. 挑要 marg 的 state 和 pose (states_to_remove / poses_to_marg)
+//          2. 把它们相关的 landmarks 分类：
+//             - 还能被其他活跃 kf 看到的：保留，host_kf 迁移到活跃 kf
+//             - 失去 host 或观测太少：一起 marg
+//          3. 构建 marg system (L_pre, b_pre) ⊕ 当前残差 → 调 MargHelper 做 QR 消元
+//          4. 更新 marg_data (L, b) 为新的 sqrt-form 信息
+//          5. 从 frame_states / frame_poses / lmdb 里移除被 marg 的变量
+//
+//        Long-term keyframes (ltkfs) 机制：少数老 kf 不被 marg 掉，长时间锚定防 drift。
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>& num_points_connected,
                                                     const std::unordered_set<KeypointId>& lost_landmaks) {
@@ -1209,6 +1281,22 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
   return true;
 }
 
+// ★★ 核心的核心 ★★ Levenberg-Marquardt 优化主循环（~450 行）
+//        每帧的 BA。流程：
+//          for (iter = 0; iter < max_iters; ++iter) {
+//            1. linearizeAbsIMU         IMU 残差 + Jacobian（关键帧间预积分 factor）
+//            2. linearizeAbsVision      视觉投影残差 + Jacobian
+//            3. linearizeMargPrior      marg prior 残差（FEJ：固定线性化点）
+//            4. LinearizationAbsQR.performQR()   ★ 逐 landmark Householder QR 消元（√BA）
+//            5. 求解消元后的 reduced system → Δx_pose
+//            6. backSubLandmarks       反代得到 Δx_landmark
+//            7. 回填 pose/landmark，算 new_cost
+//            8. if new_cost < old_cost: 接受步长, λ /= scale_down
+//               else:                   拒绝回滚, λ *= scale_up
+//            9. 收敛判定：相对 cost 变化 < 阈值 或 λ 太大
+//          }
+//        求解在 Jacobian (J) 层面，从不构造 Hessian (J^T J) —— √BA 的核心保护 fp32。
+//        LM 的 lambda 范围、damping 策略从 config.vio_lm_* 读。
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
   if (config.vio_debug) {
@@ -1660,6 +1748,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
   return true;
 }
 
+// 后端每帧主循环：先 LM 跑 √BA 优化，再做滑窗边缘化。
+//   顺序很关键：optimize 收敛到最新 MAP 后再 marginalize —— 边缘化会固定线性化点 (FEJ)，
+//   如果反过来，marg 会用过时的线性化点吸收误差，长程漂移会放大。
+//   任一步 return false 立即中断（measure 里会触发 schedule_reset）。
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::optimize_and_marg(const std::map<int64_t, int>& num_points_connected,
                                                           const std::unordered_set<KeypointId>& lost_landmaks) {

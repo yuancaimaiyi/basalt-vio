@@ -11,6 +11,45 @@
 #include <basalt/linearization/landmark_block.hpp>
 #include <basalt/utils/sophus_utils.hpp>
 
+// =====================================================================================
+// LandmarkBlockAbsDynamic —— √BA 的最小计算单元：一个 landmark 一块稠密矩阵
+// -------------------------------------------------------------------------------------
+//   √BA 核心思想 (Demmel/Schubert/Demmel 2021, "Square Root Bundle Adjustment"):
+//     传统 BA 消 landmark 靠 Schur complement: H_pp - H_pl * H_ll^-1 * H_lp，要平方 Jacobian
+//     走 H = J^T J，fp32 条件数会炸。√BA 直接在 Jacobian 层面做 QR 分解，不构造 H，
+//     把 landmark 列通过 Householder reflection 旋成上三角，Q2 自然就是 landmark 的零空间，
+//     Q2^T J_p / Q2^T r 就是消去 landmark 后的 pose-only 子系统，数值上 "不平方" => fp32 够用。
+//
+//   每个 LMB 的 storage 布局 (行主序，为 SIMD 对齐 num_cols 对 4 取整)：
+//
+//       列:   0 .................... padding_idx | pad | lm_idx | res_idx
+//            └────── J_p (所有 pose 的雅可比) ──┘ └pad┘ └ J_l ┘ └ res ┘
+//                                                       (3 列) (1 列)
+//       行 0 .. 2N-1 :  每个观测 2 行残差 (N 个观测 = 主帧+副目/目标)
+//       行 2N .. 2N+2:  landmark damping 3 行 (LM 阻尼，后面由 Givens 回填到 Jl 上三角)
+//
+//   生命周期 state 机：
+//     Uninitialized → Allocated (allocateLandmark)
+//                   → Linearized (linearizeLandmark: 填 J_p/J_l/res + sqrt_weight)
+//                   → Marginalized (performQR: Jl 消成 R, res 分裂为 Q1^T r / Q2^T r)
+//                   → Linearized (如果下一轮重新线性化)
+//
+//   和 sqrt_keypoint_vio.cpp::optimize 的对接：
+//     linearizeLandmark()       — 给每个 LMB 填 Jacobian
+//     scaleJl_cols()            — Jacobi 列缩放，改善条件数
+//     performQR()               — Householder 消 landmark，得到 [R|Q1^T Jp|Q1^T r; 0|Q2^T Jp|Q2^T r]
+//     scaleJp_cols()            — 对 pose 列做 Jacobi 缩放
+//     setLandmarkDamping(λ)     — LM 阻尼：Jl 上追加 √λ·I，用 Givens 保持三角性
+//     get_dense_Q2Jp_Q2r()      — 导出 Q2 块给上层求解 pose 增量
+//     backSubstitute(pose_inc)  — 由 pose 增量回代求 landmark 增量 (Jl·incl = -(Jr + Jp·incp))
+//
+//   关键不变量：
+//     - num_cols 对 4 取整，Eigen 向量化前提
+//     - Q1 是 Jl 的像空间 (3 维)，Q2 是 Jl 的零空间，Q2^T Jl = 0 恒成立
+//     - 阻尼的 Givens rotation 栈必须先 push 后以 adjoint 逆序 pop，否则破坏上三角
+//     - inv_dist 做 clamp 到 ≥0，防止负逆深度
+// =====================================================================================
+
 namespace basalt {
 
 template <typename Scalar, int POSE_SIZE>
@@ -32,6 +71,11 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
   using MatX = Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic>;
   using RowMatX = Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
+  // 一次性分配 storage：
+  //   - 列数 = aom.total_size (所有活跃 pose 的 6 维累加) + pad 到 4 的倍数 + 3 (Jl) + 1 (res)
+  //   - 行数 = 观测数 × 2 + 3 (damping)
+  //   - 把每个观测关联到 host/target 的绝对 pose 索引（res_idx_by_abs_pose_ 便于 addJp_diag2 做列范数）
+  //   - 遇到 marg 时 target 已不在 aom 的观测，pose_lin_vec[i] 设 nullptr，linearize 时跳过
   inline void allocateLandmark(
       Landmark<Scalar>& lm,
       const Eigen::aligned_unordered_map<std::pair<TimeCamId, TimeCamId>, RelPoseLin<Scalar>>& relative_pose_lin,
@@ -105,10 +149,21 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     state = State::Allocated;
   }
 
-  // may set state to NumericalFailure --> linearization at this state is
-  // unusable. Numeric check is only performed for residuals that were
-  // considered to be used (valid), which depends on
-  // use_valid_projections_only setting.
+  // 构造观测的 2 维重投影残差和 Jacobian：
+  //   res = π(cam, T_t_h * X_h) − obs           (2×1)
+  //   d_res_d_xi : 残差对相对位姿扰动的 Jac      (2×6)
+  //   d_res_d_p  : 残差对 landmark (direction, inv_dist) 的 Jac (2×3)
+  //
+  // 关键细节：
+  //   1. 相对位姿 T_t_h 被 chain rule 拆成对 host/target 的绝对位姿 Jac：
+  //         ∂res/∂ξ_h = d_res_d_xi * pose_lin_vec[i]->d_rel_d_h   → 填 abs_h_idx 列
+  //         ∂res/∂ξ_t = d_res_d_xi * pose_lin_vec[i]->d_rel_d_t   → 填 abs_t_idx 列
+  //      这样 LMB 直接吐绝对坐标系的 Jp，marg 时无需额外转换 (与 Rel 版的根本差异)。
+  //   2. sqrt_weight = √(huber_weight) / obs_std_dev 用来整体缩放这一行，使得
+  //      累加误差直接等于 ||storage.col(res)||^2，省掉了显式的 weight 矩阵乘法。
+  //   3. is_fixed_ (比如 host kf 已固定) 时把 d_res_d_p 清零 — landmark 跟随 host 固定。
+  //   4. 极近点 (inv_dist 大) 会让 Jp 出 nan，这里只报警清零不抛 NumericalFailure，
+  //      避免个别坏点整帧重置（历史教训）。
   inline Scalar linearizeLandmark() override {
     BASALT_ASSERT(state == State::Allocated || state == State::NumericalFailure || state == State::Linearized ||
                   state == State::Marginalized);
@@ -192,6 +247,15 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     return error_sum;
   }
 
+  // √BA 的灵魂一步：对 storage 从左边乘一个正交矩阵 Q^T，使 Jl 的 3 列变上三角 R。
+  //   做完后 storage 的几何含义：
+  //     ┌ 前 3 行 ┐   = Q1^T · [Jp | Jl | r]   =>  [ Q1^T Jp | R | Q1^T r ]
+  //     └ 其余行 ┘   = Q2^T · [Jp | Jl | r]   =>  [ Q2^T Jp | 0 | Q2^T r ]
+  //   因为 Q 是正交变换，||·||^2 不变 → 上层可以直接把 Q2 块拼成 pose-only 的大最小二乘。
+  //   注意：Jp 的 2N×6 块原地被改写成 Q1^T Jp / Q2^T Jp，不再是原始 Jacobian。
+  //
+  //   稠密小矩阵 Householder 比 Givens 带宽利用率更好 (reference: mathoverflow 227543)，
+  //   默认 use_householder=true。
   inline void performQR() override {
     BASALT_ASSERT(state == State::Linearized);
 
@@ -214,6 +278,12 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     return UILandmarkBlock{s, lm_ptr->id};
   }
 
+  // LM 阻尼：给 Jl 的 3 列额外追加一个 √λ·I 的 3×3 块（在 damping 行区域 num_rows-3..num_rows-1）。
+  //   直接追加会破坏 performQR 已建立的上三角结构，所以用 Givens rotation 把 √λ 旋回到 R 的上三角：
+  //     for n = 0..2, m = 0..n: 对 (R 的第 n 行, damping 的第 n-m 行) 做 Givens 消元。
+  //   每个 Givens 存进 damping_rotations，撤销时以 adjoint() 逆序 pop —— 这样同一帧内
+  //   LM 内层回溯 (λ 增大 / 减小) 能免重算 QR，只修改 damping。
+  //   λ=0 等价于关闭阻尼，直接把 damping 的对角清零即可。
   // Sets damping and maintains upper triangular matrix for landmarks.
   inline void setLandmarkDamping(Scalar lambda) override {
     BASALT_ASSERT(state == State::Marginalized);
@@ -251,6 +321,14 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     }
   }
 
+  // 回代：上层已求得 pose 增量 incp，这里反解 landmark 增量 incl 并更新 lm:
+  //     R · incl = −(Q1^T r + Q1^T Jp · incp)
+  //   同时顺手算模型代价变化 l_diff（用于 LM 判定 step 接受/拒绝的 rho）。
+  //   关键细节：
+  //     - det(R) 太小说明观测对该点的约束退化（退化构型/近似共线），直接跳过回代。
+  //     - 计算模型代价差 l_diff 时阻尼必须先关掉（λ 只是 LM 的正则，不属于真实代价）。
+  //     - incl 是缩放后坐标系下的增量，最后用 Jl_col_scale 还原回原始 (direction, inv_dist)。
+  //     - inv_dist clamp 到 ≥0，禁止负逆深度（landmark 跑到相机背后）。
   // lambda < 0 means computing exact model cost change
   inline void backSubstitute(const VecX& pose_inc, Scalar& l_diff) override {
     BASALT_ASSERT(state == State::Marginalized);
@@ -362,6 +440,9 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     BASALT_LOG_FATAL("not implemented");
   }
 
+  // Jacobi 预条件 (col scaling): 每列除以其范数，防止 direction/inv_dist 量级差 10^3 导致病态。
+  //   scaleJp_cols 在 QR 后 (对 Q2^T Jp 列缩放，pose 子问题的预条件)，
+  //   scaleJl_cols  在 QR 前 (对原始 Jl 缩放)。回代时 incl *= Jl_col_scale 还原。
   inline void scaleJl_cols() override {
     BASALT_ASSERT(state == State::Linearized);
 
@@ -440,6 +521,11 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     }
   }
 
+  // 3 次 Householder reflection 把 Jl 的 3 列消成上三角 R：
+  //   第 k 步：对 Jl 第 k 列的 (k..num_rows-3-1) 子段构造 Householder vector (tau, beta)，
+  //           左乘到 storage(k..num_rows-4, :) 的所有列 —— 把该列第 k 行以下全归零。
+  //   damping 的 3 行此时 Jl 下方全是 0（未开阻尼），所以 remainingRows = num_rows - k - 3，不碰 damping。
+  //   完成后 Jl[0..2,0..2] 就是上三角 R，Jl 的其他部分变 0。
   inline void performQRHouseholder() {
     VecX tempVector1(num_cols);
     VecX tempVector2(num_rows - 3);
@@ -471,6 +557,11 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     }
   }
 
+  // 导出 Q2 块给上层做 pose 子问题：
+  //   Q2Jp.block(start_idx, 0, num_rows-3, padding_idx) = Q2^T Jp
+  //   Q2r.segment(start_idx, num_rows-3)                = Q2^T r
+  //   前 3 行 (Q1) 被跳过 — 它们属于 landmark 内部，由 backSubstitute 消化。
+  //   上层会把所有 LMB 的 Q2 块按 start_idx 偏移竖直拼起来，整体就是 argmin ||Q2_all · δp + Q2_all · r||^2 。
   void get_dense_Q2Jp_Q2r(MatX& Q2Jp, VecX& Q2r, size_t start_idx) const override {
     Q2r.segment(start_idx, num_rows - 3) = storage.col(res_idx).tail(num_rows - 3);
 

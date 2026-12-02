@@ -36,8 +36,46 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/utils/assert.h>
 #include <basalt/vi_estimator/marg_helper.h>
 
+// =====================================================================================
+// MargHelper —— 滑窗边缘化的三种实现：把"要丢的"变量折叠成"要留的"的先验
+// -------------------------------------------------------------------------------------
+//   背景：滑窗 VIO 随时间会把老关键帧/IMU 状态扔出窗口，但它们携带的信息不能丢，
+//         需要变成一个关于 "剩余变量" 的高斯先验 (Schur complement)。
+//         写成最小二乘形式就是 argmin || marg_sqrt_H · x + marg_sqrt_b ||^2。
+//
+//   三个入口，对应三种表示组合（输入格式 → 输出格式）：
+//
+//     ┌───────────────────────────────────────────────────────────────────────┐
+//     │ 函数名                     输入          输出         用法             │
+//     ├───────────────────────────────────────────────────────────────────────┤
+//     │ marginalizeHelperSqToSq    H, b          H', b'       传统 BA, 平方 H  │
+//     │ marginalizeHelperSqToSqrt  H, b          √H', √b'     桥接：Sq→√       │
+//     │ marginalizeHelperSqrtToSqrt Q2Jp, Q2r    √H', √b'     纯 √BA 推荐      │
+//     └───────────────────────────────────────────────────────────────────────┘
+//
+//   √ 形式的好处：fp32 下条件数平方根倍改善，sqrt_keypoint_vio 默认走 SqrtToSqrt。
+//
+//   通用流程 (以 SqToSq 为例):
+//     1. 用 Permutation 把 idx_to_keep 排前面、idx_to_marg 排后面，H/b 重排成 [[Hkk Hkm; Hmk Hmm], [bk; bm]]
+//     2. 对 Hmm 做 COD 伪逆 (completeOrthogonalDecomposition) —— 比 SVD 快, 比 LDLT 稳，
+//        实验选出来的折衷 (注释里有列明放弃的方案)
+//     3. 应用 Schur complement:
+//           H' = Hkk − Hkm · Hmm^{-1} · Hmk
+//           b' = bk  − Hkm · Hmm^{-1} · bm
+//     4. 返回 H'/b' 作为下一轮优化的先验
+//
+//   FEJ (First Estimate Jacobians) 怎么保证：
+//     调用方 (sqrt_keypoint_vio::marginalize) 在把 H/b 送进来之前已经把要 marg 的变量
+//     的线性化点锁死（_lin 版本），下一轮围绕这个固定点重线性化保持零空间一致性，
+//     防止重新线性化把 gauge freedom (xyz + yaw) 吸收成假信息导致漂移。
+// =====================================================================================
+
 namespace basalt {
 
+// 传统 Schur complement：输入输出都是 H/b (平方形式)。
+//   核心步骤：排列 → 对 Hmm 做 COD 伪逆 → H' = Hkk − Hkm·Hmm^{-1}·Hmk，b' 同理。
+//   用 COD 而不是 LDLT 是因为 Hmm 接近奇异时 LDLT 会炸；用 COD 而不是 SVD 是因为更快。
+//   注意 abs_H / abs_b 原地被排列然后 resize(0)，调用方不要再用。
 template <class Scalar_>
 void MargHelper<Scalar_>::marginalizeHelperSqToSq(MatX& abs_H, VecX& abs_b, const std::set<int>& idx_to_keep,
                                                   const std::set<int>& idx_to_marg, MatX& marg_H, VecX& marg_b) {
@@ -116,6 +154,13 @@ void MargHelper<Scalar_>::marginalizeHelperSqToSq(MatX& abs_H, VecX& abs_b, cons
   abs_b.resize(0);
 }
 
+// 桥接版：输入是 H/b (平方形式)，输出是 √H / √b (开方形式)。
+//   先按 SqToSq 做 Schur 得到 marg_H / marg_b, 再用 LDLT 分解:
+//       marg_H = P^T · L · D · L^T · P
+//   取 marg_sqrt_H = √D · L^T · P，使得 marg_sqrt_H^T · marg_sqrt_H == marg_H。
+//   对应的 √b 由 marg_b = √H^T · √b 反解: √b = √D^{-1} · L^{-1} · P · marg_b。
+//   D 里负值 (数值噪声导致) clamp 到 0, D≈0 的分量对应 b=0 — 等价于那个方向无约束。
+//   用途：旧版 pipeline 的 H/b 想接入新版 √BA 优化器时的过渡。
 template <class Scalar_>
 void MargHelper<Scalar_>::marginalizeHelperSqToSqrt(MatX& abs_H, VecX& abs_b, const std::set<int>& idx_to_keep,
                                                     const std::set<int>& idx_to_marg, MatX& marg_sqrt_H,
@@ -245,6 +290,14 @@ void MargHelper<Scalar_>::marginalizeHelperSqToSqrt(MatX& abs_H, VecX& abs_b, co
   abs_b.resize(0);
 }
 
+// 纯 √BA 版 (sqrt_keypoint_vio 默认走这里)：输入输出都是 √ 形式，全程不碰 H。
+//   输入 Q2Jp / Q2r 是所有 LMB 消过 landmark 后的 pose-only 残差系统 (竖直拼起来)。
+//   做法：对 Q2Jp 的列再做一次 Householder QR，按 "idx_to_marg 排前面, idx_to_keep 排后面" 的顺序：
+//       ┌ marg_rank 行 ┐    [R_mm  R_mk ]   ← 这些行完全由要 marg 的列贡献，丢掉
+//       │ 其余 keep 行 │    [ 0    R_kk ]   ← 新的 √H'，就是对剩余变量的边缘先验
+//       └              ┘    [Q^T r]        ← 对应的 √b'
+//   秩亏保护：|beta| < √eps 认为该列已线性相关，置 0 跳过累计 rank。
+//   相比 SqToSq：中间不构造 H = J^T J（平方运算放大条件数），fp32 下 FEJ 零空间保得更干净。
 template <class Scalar_>
 void MargHelper<Scalar_>::marginalizeHelperSqrtToSqrt(MatX& Q2Jp, VecX& Q2r, const std::set<int>& idx_to_keep,
                                                       const std::set<int>& idx_to_marg, MatX& marg_sqrt_H,

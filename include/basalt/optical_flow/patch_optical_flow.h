@@ -32,6 +32,30 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
+// =====================================================================================
+// PatchOpticalFlow —— 前端具体实现之一：reference-patch KLT
+// -------------------------------------------------------------------------------------
+//   核心思想：每个 landmark 创建时保存"参考 patch"（源图像金字塔上的像素窗口），
+//   后续所有帧都对齐到参考 patch，不是帧间逐帧传递。
+//   优点：无累积 drift，追踪质量稳定
+//   缺点：外观变化大时 track 短（光照变、视角变 → 追不上）→ TODO 里也提到 patch 永不清理有内存增长隐患
+//
+//   对比 FrameToFrameOpticalFlow（frame_to_frame_optical_flow.h）：
+//     - F2F ：帧间传递 patch，长 track 但随时间 drift
+//     - Patch：参考不变，短 track 但每帧都基准对齐（不 drift）
+//
+//   processingLoop() 流程：
+//     1. 等 input_img_queue 来下一帧
+//     2. processImu()         : 用缓存 IMU 对位姿做预测（给 KLT 当初值）
+//     3. processFrame()       : 新建图像金字塔
+//     4. trackPoints()        : 并行 KLT，每个 landmark 调 trackPoint() → trackPointAtLevel()
+//     5. filterPoints()       : 用立体对极约束 + 深度范围过滤野点
+//     6. addPoints()          : 追踪数 < 阈值时补新的 FAST 角点
+//     7. output_queue->push(OpticalFlowResult)
+//
+//   KLT 算法细节：inverse compositional 变种（Baker-Matthews 2004），
+//   在 trackPointAtLevel() 里实现；逐层由粗到细 (多金字塔层级)。
+// =====================================================================================
 #pragma once
 
 #include <sophus/se2.hpp>
@@ -101,6 +125,8 @@ class PatchOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
     patches.reserve(3000);
   }
 
+  // 前端工作线程主循环。阻塞 pop input_img_queue，处理完 push output_queue。
+  //        收到 nullptr 退出（stop() 推 sentinel）。
   void processingLoop() override {
     using std::make_shared;
     OpticalFlowInput::Ptr img;
@@ -174,6 +200,12 @@ class PatchOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
     return pim;
   }
 
+  // 一帧完整处理：
+  //   1. 建新金字塔（TBB 并行每个相机）
+  //   2. KLT 追踪老关键点（trackPoints）
+  //   3. 立体对极约束过滤（filterPoints）
+  //   4. 补新 FAST 角点（addPoints，当数量不够时）
+  // 第一帧（t_ns < 0）走冷启动分支：没有追踪，直接 addPoints 补齐。
   void processFrame(int64_t curr_t_ns, OpticalFlowInput::Ptr& new_img_vec) {
     for (const auto& v : new_img_vec->img_data) {
       if (!v.img.get()) return;
@@ -250,6 +282,10 @@ class PatchOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
     frame_counter++;
   }
 
+  // 批量追踪：对输入的每个 landmark 调用 trackPoint() 做 KLT。
+  //        用 tbb::parallel_for 并行，每核处理一个 landmark 子集。
+  //        pyr_1 = 参考金字塔（landmark 创建时的那一帧的金字塔，PatchOpticalFlow 特色）
+  //        pyr_2 = 当前帧金字塔
   void trackPoints(const ManagedImagePyr<uint16_t>& pyr_1, const ManagedImagePyr<uint16_t>& pyr_2,  //
                    const Keypoints& keypoint_map_1, Keypoints& keypoint_map_2, Keypoints& guesses,  //
                    const Masks& masks1, const Masks& masks2, const SE3& T_c1_c2, size_t cam1, size_t cam2) const {
@@ -341,6 +377,9 @@ class PatchOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
     guesses.insert(guesses_tbb.begin(), guesses_tbb.end());
   }
 
+  // 单个 landmark 的 KLT：从最粗金字塔层逐级细化到最精层。
+  //        每层调 trackPointAtLevel() 做 inverse compositional 迭代。
+  //        粗层收敛为细层提供好初值 → 大位移也能追上。
   inline bool trackPoint(const ManagedImagePyr<uint16_t>& pyr, const Eigen::aligned_vector<PatchT>& patch_vec,
                          Eigen::AffineCompact2f& transform) const {
     bool patch_valid = true;
@@ -367,6 +406,10 @@ class PatchOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
     return patch_valid;
   }
 
+  // KLT 的"最内核"：在单个金字塔层上做 inverse compositional Gauss-Newton 迭代。
+  //        inverse compositional = Hessian 和参考 patch 梯度在构造 PatchT 时预计算，
+  //        每次迭代只算残差向量和 J^T*r，Hessian 不重算 → 比标准 Lucas-Kanade 快很多。
+  //        收敛判据：步长 < 阈值 或 达到最大迭代次数。失败判定：残差超限或 patch 出界。
   inline bool trackPointAtLevel(const Image<const uint16_t>& img_2, const PatchT& dp,
                                 Eigen::AffineCompact2f& transform) const {
     bool patch_valid = true;
@@ -472,6 +515,10 @@ class PatchOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
     return masks;
   }
 
+  // 当前追踪的 keypoints 数 < 阈值时补新角点。
+  //        用 FAST 检测 + 栅格化 NMS（每格只留最强响应）→ keypoint 空间分布均匀。
+  //        第一个相机（cam0）先检测，然后其他相机（cam1..）用 cam0OverlapCellsMasksForCam
+  //        遮住 cam0 已有点所在的区域，这样立体对里 cam1 不会重复选同一个物理点。
   void addPoints() {
     Masks& ms0 = transforms->input_images->masks.at(0);
     Keypoints kpts0 = addPointsForCamera(0);
@@ -534,6 +581,9 @@ class PatchOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
     }
   }
 
+  // 用对极约束过滤。立体对：cam0 和 cam1 中对应点必须在对极线附近（阈值
+  //        optical_flow_epipolar_error），否则认为是误匹配。E 矩阵在 OpticalFlowTyped
+  //        构造时预计算好（见 optical_flow.h）。
   void filterPoints() {
     for (size_t i = 1; i < getNumCams(); i++) {
       filterPointsForCam(i);

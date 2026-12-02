@@ -33,6 +33,39 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
+// =====================================================================================
+// basalt_vio 可执行程序入口 —— 跑数据集版本的 VIO pipeline
+// -------------------------------------------------------------------------------------
+//   数据流（三条 TBB 线程并行）
+//
+//     feed_images_thread  ──► opt_flow->input_img_queue  ──► OpticalFlow (前端)
+//                                                                │ output_queue
+//                                                                ▼
+//     feed_imu_thread     ──► vio->imu_data_queue    ──► VioEstimator (后端 √BA)
+//                                                                │ out_state_queue
+//                                                                ▼
+//                                                       state_consumer_thread
+//                                                                │
+//                                                                ▼
+//                                                             Pose 输出
+//
+//   注意 OpticalFlow 和 VioEstimator 是两个独立线程，队列解耦——端到端延迟
+//   取两段 max 不是 sum（Basalt 性能优于 ORB-SLAM3 的架构根因）。
+//
+//   入口函数链条：
+//     main()  →  basalt_vio_ui::start(argc, argv)  →  parse 参数 + 装载数据 +
+//                创建前端/后端 + 挂队列 + 启动线程 + run_ui()
+//
+//   阅读顺序建议：
+//     1. main()                 文件最末
+//     2. basalt_vio_ui::start() 组装 pipeline 的中心
+//     3. feed_images/feed_imu   数据注入
+//     4. pop_state              后端产出 pose 的消费点
+//     5. run_ui                 Pangolin 事件循环
+//
+//   只读纯 VIO 路径的话，GUI (run_ui / draw_* / log_*) 可以跳过。
+// =====================================================================================
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -128,6 +161,26 @@ std::ostream& operator<<(std::ostream& os, const vit::TimeStats& s) {
 }
 }  // namespace
 
+// =====================================================================================
+// basalt_vio_ui —— 整个可执行程序的"大对象"
+// -------------------------------------------------------------------------------------
+// 继承自 vis::VIOUIBase（Pangolin UI 基类），聚合了：
+//   * 数据集（vio_dataset）                  —— 源头
+//   * 前端 opt_flow（父类成员，见 VIOUIBase）—— OpticalFlow
+//   * 后端 vio（父类成员）                    —— VioEstimator (√BA)
+//   * 可视化队列 out_vis_queue               —— 送 UI
+//   * 状态队列 out_state_queue               —— 送 pop_state() 消费
+//   * 若干工作线程 (feed_images/feed_imu/vis/ui/state_consumer/queues_printer)
+//   * GUI 按钮和 Var<>s（Pangolin 控件）
+//
+// 主要方法：
+//   start(argc,argv) : 装载数据、建管线、起线程、跑 UI
+//   stop()           : join 所有线程、保存轨迹
+//   feed_images()    : 从数据集喂图像进前端
+//   feed_imu()       : 从数据集喂 IMU 进后端+前端
+//   pop_state()      : 从 out_state_queue 消费 pose
+//   run_ui()         : Pangolin 主循环
+// =====================================================================================
 struct basalt_vio_ui : vis::VIOUIBase {
   VioDatasetPtr vio_dataset;
   int64_t start_t_ns = -1;
@@ -231,6 +284,8 @@ struct basalt_vio_ui : vis::VIOUIBase {
     }
   };
 
+  // 核心入口：parse CLI → 装载 calib/config/dataset → 建前端+后端 →
+  //        挂队列 → 起线程 → 跑 UI。读这一个函数就看懂了整个程序的组装逻辑。
   int start(int argc, char** argv) {
     bool print_queue = false;
     std::string cam_calib_path;
@@ -301,6 +356,7 @@ struct basalt_vio_ui : vis::VIOUIBase {
       }
     }
 
+    // 组装前端：装载数据集 + 创建 OpticalFlow 并启动它的工作线程
     {
       basalt::DatasetIoInterfacePtr dataset_io = basalt::DatasetIoFactory::getDatasetIo(dataset_type);
 
@@ -313,6 +369,8 @@ struct basalt_vio_ui : vis::VIOUIBase {
       show_frame.Meta().range[1] = frame_count - 1;
       show_frame.Meta().gui_changed = true;
 
+      // 工厂根据 config 选择具体前端实现（PatchOpticalFlow / FrameToFrame 等），
+      // start() 内部会 spawn 一个 TBB task 消费 input_img_queue。
       opt_flow = basalt::OpticalFlowFactory::getOpticalFlow(config, calib);
       opt_flow->start();
 
@@ -323,17 +381,24 @@ struct basalt_vio_ui : vis::VIOUIBase {
       }
     }
 
+    // 组装后端 + 连接前后端队列
+    //   - VioEstimator 是 √BA 优化器（SqrtKeypointVioEstimator / SqrtKeypointVoEstimator）
+    //   - initialize(0,0) 用零 bias 启动，真实 bias 由 VIO 在线估计
+    //   - 关键连接：opt_flow.output → vio.vision_data_queue  (前端 → 后端)
+    //              vio.opt_flow_depth/state/lm_bundle → opt_flow.*  (后端反馈给前端)
+    // 这里的"反向"队列是 Basalt 独特之处：后端会把当前位姿/深度猜测 feed 回前端，
+    // 帮助 KLT 收敛更快、处理大位移更稳。
     {
       vio = basalt::VioEstimatorFactory::getVioEstimator(config, calib, basalt::constants::g, use_imu, use_double);
       vio->initialize(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
 
-      opt_flow->output_queue = &vio->vision_data_queue;
+      opt_flow->output_queue = &vio->vision_data_queue;      // 前端 → 后端
       opt_flow->show_gui = show_gui;
-      if (show_gui) vio->out_vis_queue = &out_vis_queue;
-      vio->out_state_queue = &out_state_queue;
-      vio->opt_flow_depth_guess_queue = &opt_flow->input_depth_queue;
-      vio->opt_flow_state_queue = &opt_flow->input_state_queue;
-      vio->opt_flow_lm_bundle_queue = &opt_flow->input_lm_bundle_queue;
+      if (show_gui) vio->out_vis_queue = &out_vis_queue;      // 后端 → GUI
+      vio->out_state_queue = &out_state_queue;                // 后端 → pop_state
+      vio->opt_flow_depth_guess_queue = &opt_flow->input_depth_queue;      // 后端 → 前端
+      vio->opt_flow_state_queue = &opt_flow->input_state_queue;            //   (预测提示)
+      vio->opt_flow_lm_bundle_queue = &opt_flow->input_lm_bundle_queue;    //
     }
 
     basalt::MargDataSaver::Ptr marg_data_saver;
@@ -362,6 +427,15 @@ struct basalt_vio_ui : vis::VIOUIBase {
       continue_btn = false;  // Disable automatically feeding next frame
       continue_fast = true;  // Move to the latest computed frame automatically
     }
+    // 启动三条必要工作线程 + 两条可选线程：
+    //   必要：
+    //     feed_images_thread     : 从数据集加载图像帧，push 给前端
+    //     feed_imu_thread        : 从数据集加载 IMU 样本，push 给前端+后端
+    //     state_consumer_thread  : 轮询 out_state_queue 消费 pose（非 deterministic 模式）
+    //   可选：
+    //     vis_thread             : show_gui=true 时消费 out_vis_queue 刷新 UI
+    //     queues_printer_thread  : print_queue=true 时每秒打印队列长度
+    //   前端和后端各自的工作线程由它们内部 start() 时 spawn（不在这里）。
     feed_images_thread = thread([this]() { feed_images(); });
     feed_imu_thread = thread([this]() { feed_imu(); });
 
@@ -441,6 +515,9 @@ struct basalt_vio_ui : vis::VIOUIBase {
     return false;
   }
 
+  // 从后端 pose 输出队列 pop 一个 state（PoseVelBiasState = pose + 速度 + bias）。
+  //        阻塞等待下一个 state；收到 nullptr sentinel 表示 pipeline 结束。
+  //        被 state_consumer_thread 循环调用；deterministic 模式下由 feed_images 同步调。
   bool pop_state() {
     basalt::PoseVelBiasState<double>::Ptr data;
     out_state_queue.pop(data);
@@ -854,6 +931,9 @@ struct basalt_vio_ui : vis::VIOUIBase {
   }
 
   // Feed functions
+  // feed_images / feed_imu 是数据集 → pipeline 的"源头"。
+  //        离线 vio 版本是按最快速度喂数据；在线版本（basalt_vio_rt 之类）会按真实时间戳 sleep。
+  //        最后都推一个 nullptr 作为 sentinel 通知下游线程结束。
   void feed_images() {
     std::cout << "Started input_data thread " << std::endl;
 
@@ -900,6 +980,8 @@ struct basalt_vio_ui : vis::VIOUIBase {
     std::cout << "Finished input_data thread " << std::endl;
   }
 
+  // 同时把 IMU 推给前端（opt_flow，用于预测光流初值）和后端（vio，用于预积分）。
+  //        前端只拿到 IMU 做 state 预测，不做预积分；预积分发生在后端。
   void feed_imu() {
     for (size_t i = 0; i < vio_dataset->get_gyro_data().size(); i++) {
       if (vio->finished || terminate) {
@@ -1246,6 +1328,8 @@ struct basalt_vio_ui : vis::VIOUIBase {
   }
 };
 
+// C++ 入口。整个 main 只有 4 行：构造 UI 对象 → start() 跑全流程 → stop() 清理。
+//        真正的"程序逻辑"在 basalt_vio_ui::start()，先去那边读。
 int main(int argc, char** argv) {
   basalt_vio_ui u{};
 

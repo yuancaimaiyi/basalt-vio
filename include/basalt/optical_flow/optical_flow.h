@@ -32,6 +32,36 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
+// =====================================================================================
+// OpticalFlow 前端接口
+// -------------------------------------------------------------------------------------
+//   Basalt 前端的抽象基类。具体实现有：
+//     * PatchOpticalFlow            (patch_optical_flow.h)              — 稠密 patch KLT
+//     * FrameToFrameOpticalFlow     (frame_to_frame_optical_flow.h)     — 帧间 KLT
+//     * MultiscaleFrameToFrameOF    (multiscale_frame_to_frame_...h)    — 多尺度版
+//   由 OpticalFlowFactory::getOpticalFlow(config, cam) 根据 config 选择一个。
+//
+//   数据流：
+//     input_img_queue       ──┐
+//     input_imu_queue       ──┤   processingLoop() ──► output_queue → VioEstimator
+//     input_depth_queue     ──┤   (后端反馈的猜测)
+//     input_state_queue     ──┤
+//     input_lm_bundle_queue ──┘
+//
+//   关键类型：
+//     OpticalFlowInput  : 一帧立体图像 + 时间戳 + (可选) 深度猜测/mask
+//     OpticalFlowResult : 追踪后的 keypoints + 金字塔层级 + 响应值
+//     Keypoint = Eigen::AffineCompact2f  : 像素位置 + 2x2 仿射矩阵（描述 patch warp）
+//
+//   队列容量：input_img_queue=10（约 330ms@30fps 的缓冲，防止突发卡 UI），
+//            input_imu_queue=300（约 1.5s@200Hz，高频但轻量）。
+//
+//   后端 → 前端 的 3 个反馈队列是 Basalt 的独特设计：
+//     input_depth_queue : 下一帧的深度猜测（帮 KLT 收敛）
+//     input_state_queue : 预测位姿（预测 keypoint 位置）
+//     input_lm_bundle_queue : 已知的 3D landmarks（帮立体匹配）
+//   典型纯 OF 实现都是单向，Basalt 利用后端信息反过来帮前端是性能差异的关键。
+// =====================================================================================
 #pragma once
 
 #include <chrono>
@@ -117,6 +147,9 @@ struct OpticalFlowResult {
   OpticalFlowInput::Ptr input_images;
 };
 
+// 前端基类。所有具体实现都继承它并重写 processingLoop()。
+//   start() 会 spawn 一个 std::thread 跑 processingLoop()，它从 input_img_queue
+//   阻塞 pop，处理完 push 到 output_queue（由外部 VIO 挂上）。
 class OpticalFlowBase {
  public:
   using Ptr = std::shared_ptr<OpticalFlowBase>;

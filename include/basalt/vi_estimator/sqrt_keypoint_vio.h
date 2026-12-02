@@ -32,6 +32,45 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
+// =====================================================================================
+// SqrtKeypointVioEstimator —— Basalt 后端 VIO 主类（整个项目的"心脏"）
+// -------------------------------------------------------------------------------------
+//   √BA 滑窗 VIO，基于 Demmel 2021 CVPR "Square Root Bundle Adjustment"。
+//   继承：
+//     * VioEstimatorBase            — VIO 抽象接口（队列、生命周期）
+//     * SqrtBundleAdjustmentBase    — √BA 实现（sqrt_ba_base.cpp）
+//
+//   内部状态（滑窗）：
+//     frame_states   : 最近 N 帧的 PoseVelBiasState（位姿 + 速度 + bias）
+//     frame_poses    : 老关键帧 pose（只用于 BA 投影，无速度/bias）
+//     landmarks      : 当前活跃 landmarks (LandmarkDatabase)
+//     imu_meas       : 关键帧间预积分测量
+//     marg_data      : 边缘化先验（信息矩阵 L + 向量 b，sqrt form）
+//
+//   核心调用链：
+//     addVisionToQueue() / addIMUToQueue()  数据入队列（外部 call-in）
+//                 │
+//                 ▼
+//     processing thread 消费队列 → measure()
+//                                      │
+//                                      ├── linearizeAbsIMU()   残差 + Jacobian
+//                                      ├── linearizeAbsVision()
+//                                      ├── optimize()           Levenberg-Marquardt
+//                                      │       └─ LinearizationAbsQR::performQR()  ← √BA 核心
+//                                      ├── optimize_and_marg()
+//                                      │       └─ marginalize() → MargHelper (FEJ)
+//                                      └── push PoseVelBiasState 到 out_state_queue
+//
+//   阅读顺序建议（.cpp 侧）：
+//     1. initialize / scheduleResetState   冷启动 / 重置
+//     2. addVisionToQueue + addIMUToQueue + measure()  数据入口
+//     3. optimize()                        LM 优化主循环
+//     4. optimize_and_marg / marginalize   关键帧管理 + marg prior 更新
+//     5. takeLongTermKeyframe              长期关键帧机制（防长 drift）
+//
+//   阅读建议：重模板 + Eigen 稠密，第一遍只看函数签名+调用图，第二遍再看实现。
+//   checkMargNullspace/checkMargEigenvalues 是调试辅助，正常运行不触发。
+// =====================================================================================
 #pragma once
 
 #include <thread>
@@ -92,9 +131,13 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
 
   SqrtKeypointVioEstimator(const Eigen::Vector3d& g, const basalt::Calibration<double>& calib, const VioConfig& config);
 
+  // 两个 initialize 重载：有已知初值版本 / 零初值版本（线上冷启动）。
+  //        零初值版本需要前几秒 IMU 来估重力方向（gravity alignment）。
   void initialize(int64_t t_ns, const Sophus::SE3d& T_w_i, const Eigen::Vector3d& vel_w_i, const Eigen::Vector3d& bg,
                   const Eigen::Vector3d& ba) override;
 
+  // 异步请求重置内部状态；真正的 reset 在 processing thread 下一次 measure() 时执行，
+  //        避免 race condition。应用场景：VIO limited / 快速运动追丢 / 用户手动触发。
   void scheduleResetState() override;
   bool resetState(typename IntegratedImuMeasurement<Scalar>::Ptr& meas);
 
@@ -115,16 +158,38 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
 
   typename ImuData<Scalar>::Ptr popFromImuDataQueue();
 
+  // 后端对每一帧的"核心处理单元"。
+  //        入参：前端追踪结果 opt_flow_meas + 这一帧与上帧之间的 IMU 预积分 meas
+  //        做的事：
+  //          1. 把新 landmarks 加进 LandmarkDatabase
+  //          2. 决定是否成为新关键帧（关键帧判据在函数内部）
+  //          3. 调 optimize_and_marg() → optimize() + marginalize()
+  //          4. push 当前 pose 到 out_state_queue
+  //        返回：false 表示 vio 结束/失败
   bool measure(const OpticalFlowResult::Ptr& opt_flow_meas, const typename IntegratedImuMeasurement<Scalar>::Ptr& meas);
 
   // int64_t propagate();
   // void addNewState(int64_t data_t_ns);
 
+  // 一次完整的 optimize + marginalize 流水线。调用关系：
+  //        optimize() → 多次 LM 迭代到收敛
+  //        marginalize() → 决定哪些 kf 要 marg，调 MargHelper 更新 marg prior
   bool optimize_and_marg(const std::map<int64_t, int>& num_points_connected,
                          const std::unordered_set<KeypointId>& lost_landmaks);
 
+  // 边缘化调度：
+  //        - 只 marg 老的非关键帧的 state（frame_states）
+  //        - 老关键帧（frame_poses）保留但不优化 pose（视情况 marg）
+  //        - 真正的信息矩阵操作在 MargHelper::marginalizeHelperSqToSq
+  //        不做反转 H_pp^-1，用 √ 形式的信息矩阵 L 和 b。
   bool marginalize(const std::map<int64_t, int>& num_points_connected,
                    const std::unordered_set<KeypointId>& lost_landmaks);
+
+  // LM 优化主循环。每次迭代：
+  //        1. linearizeAbsIMU + linearizeAbsVision + linearizeMargPrior → 残差 + Jacobian
+  //        2. LinearizationAbsQR.performQR() → 逐 landmark QR 消元（√BA 核心）
+  //        3. 求 Δx → 回填 pose/landmark
+  //        4. 判断收敛（cost 下降不够）/ 增大 λ 退回
   bool optimize();
 
   bool show_uimat(UIMAT m) const;
