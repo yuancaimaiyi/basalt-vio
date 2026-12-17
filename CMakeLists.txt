@@ -446,6 +446,8 @@ target_sources(
          ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/vi_estimator/sqrt_keypoint_vio.h
          ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/vi_estimator/sqrt_keypoint_vo.h
          ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/vi_estimator/vio_estimator.h
+         ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/vi_estimator/vio_initializer.h
+         ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/vi_estimator/visual_pose_tracker.h
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/landmark_block.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/linearization_abs_qr.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/src/linearization/linearization_abs_sc.cpp
@@ -464,6 +466,8 @@ target_sources(
           ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/sqrt_keypoint_vio.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/sqrt_keypoint_vo.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/vio_estimator.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/vio_initializer.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/visual_pose_tracker.cpp
 )
 
 target_link_libraries(
@@ -534,6 +538,12 @@ if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
 
   add_executable(basalt_vio_sim src/vio_sim.cpp)
   target_link_libraries(basalt_vio_sim basalt_internal pangolin basalt::cli11)
+
+  add_executable(basalt_init_sim src/vio_initializer_sim.cpp)
+  target_link_libraries(basalt_init_sim basalt_internal)
+
+  add_executable(basalt_tracker_sim src/visual_pose_tracker_sim.cpp)
+  target_link_libraries(basalt_tracker_sim basalt_internal)
 
   add_executable(basalt_mapper_sim src/mapper_sim.cpp)
   target_link_libraries(basalt_mapper_sim basalt_internal pangolin basalt::cli11)

@@ -140,6 +140,26 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(const Eigen::Vector3
 
   opt_started = false;
 
+  // VINS 动态初始化 (阈值全部从 VioConfig 读;config.vinit_enable=false 则不装)
+  if (config.vinit_enable) {
+    max_init_frames_ = config.vinit_max_frames;
+
+    VioInitializerOptions init_opts;
+    init_opts.min_frames = config.vinit_min_frames;
+    init_opts.max_frames = config.vinit_max_frames;
+    init_opts.min_avg_parallax_px = static_cast<float>(config.vinit_min_avg_parallax_px);
+    init_opts.min_translation_m = static_cast<float>(config.vinit_min_translation_m);
+    vins_init_.reset(new VioInitializer<Scalar>(calib, init_opts));
+
+    typename VisualPoseTracker<Scalar>::Options tr_opts;
+    tr_opts.huber_px_thresh = static_cast<Scalar>(config.vinit_tracker_huber_px);
+    tr_opts.outlier_px_thresh = static_cast<Scalar>(config.vinit_tracker_outlier_px);
+    tr_opts.min_pnp_landmarks = config.vinit_tracker_min_pnp_landmarks;
+    tr_opts.min_stereo_landmarks = config.vinit_tracker_min_stereo_landmarks;
+    tr_opts.max_depth = static_cast<Scalar>(config.vinit_tracker_max_depth_m);
+    vis_tracker_.reset(new VisualPoseTracker<Scalar>(calib, tr_opts));
+  }
+
   vision_data_queue.set_capacity(10);
   imu_data_queue.set_capacity(300);
 }
@@ -223,7 +243,161 @@ bool SqrtKeypointVioEstimator<Scalar>::resetState(typename IntegratedImuMeasurem
 
   opt_started = false;
   schedule_reset = false;
+
+  // Reset VINS 动态初始化状态
+  init_state_ = InitState::COLLECTING;
+  frames_since_init_start_ = 0;
+  if (vins_init_) vins_init_->reset();
+  if (vis_tracker_) vis_tracker_->reset();
+
   return false;
+}
+
+// -----------------------------------------------------------------------------
+// performVinsReplay —— P2.3 终极版: 清空状态, 用 VINS result 重塞, 重放 buffer
+//
+// 步骤:
+//   1. 保留一份 buffer 的拷贝 (self-member 在 caller 清空)
+//   2. 清空: frame_states, frame_poses, imu_meas, lmdb, prev_opt_flow_res, marg_data...
+//      (相当于把 resetState() 里面的清理动作 inline 跑一遍, 但不丢队列)
+//   3. 用 r.T_w_i_0, v_w_0, bg, ba 塞第一帧 (代替 line 378-402 的 single-accel init)
+//   4. 遍历 buffer 剩余帧, 调 measure() 重放
+//      - 期间 in_replay_ = true, 避免再触发 VINS branch
+//      - meas 对象已含 d_state_d_bg 一阶修正, 对 BA 足够
+// -----------------------------------------------------------------------------
+template <class Scalar_>
+bool SqrtKeypointVioEstimator<Scalar_>::performVinsReplay(
+    const typename VioInitializer<Scalar>::Result& r) {
+  if (vinit_replay_buffer_.empty()) return false;
+
+  // --- 1. 保留 buffer 拷贝 (deque 自身会在 return 后被 caller clear)
+  std::deque<VinitReplayEntry> buf = vinit_replay_buffer_;
+
+  // --- 2. 清空状态 (对齐 resetState 的内部清理, 但不碰队列/线程)
+  last_processed_t_ns = 0;
+  frame_states.clear();
+  frame_poses.clear();
+  lmdb.clear();
+  take_kf = true;
+  frames_after_kf = 0;
+  kf_ids.clear();
+  ltkfs.clear();
+  imu_meas.clear();
+  prev_opt_flow_res.clear();
+  num_points_kf.clear();
+
+  // marg_data 重置为 reset() 里一样的初始先验
+  marg_data.is_sqrt = config.vio_sqrt_marg;
+  marg_data.order.abs_order_map.clear();
+  marg_data.order.items = 0;
+  marg_data.order.total_size = 0;
+  marg_data.H.setZero(POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE);
+  marg_data.b.setZero(POSE_VEL_BIAS_SIZE);
+
+  nullspace_marg_data.is_sqrt = marg_data.is_sqrt;
+  nullspace_marg_data.order.abs_order_map.clear();
+  nullspace_marg_data.order.items = 0;
+  nullspace_marg_data.order.total_size = 0;
+  nullspace_marg_data.H.setZero(POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE);
+  nullspace_marg_data.b.setZero(POSE_VEL_BIAS_SIZE);
+
+  if (marg_data.is_sqrt) {
+    marg_data.H.diagonal().template head<3>().setConstant(std::sqrt(Scalar(config.vio_init_pose_weight)));
+    marg_data.H(5, 5) = std::sqrt(Scalar(config.vio_init_pose_weight));
+    marg_data.H.diagonal().template segment<3>(9).array() = std::sqrt(Scalar(config.vio_init_ba_weight));
+    marg_data.H.diagonal().template segment<3>(12).array() = std::sqrt(Scalar(config.vio_init_bg_weight));
+  } else {
+    marg_data.H.diagonal().template head<3>().setConstant(Scalar(config.vio_init_pose_weight));
+    marg_data.H(5, 5) = Scalar(config.vio_init_pose_weight);
+    marg_data.H.diagonal().template segment<3>(9).array() = Scalar(config.vio_init_ba_weight);
+    marg_data.H.diagonal().template segment<3>(12).array() = Scalar(config.vio_init_bg_weight);
+  }
+
+  opt_started = false;
+  // 重置 frame_count 让重放后的 frame_idx 从 0 重新开始
+  frame_count = 0;
+
+  // --- 3. 塞第一帧: 用 r.T_w_i_0 / v_w_0 / bg / ba
+  const VinitReplayEntry& first = buf.front();
+  last_state_t_ns = first.opt_flow->t_ns;
+
+  imu_meas[last_state_t_ns] = IntegratedImuMeasurement<Scalar>(last_state_t_ns, r.bg, r.ba);
+  frame_states[last_state_t_ns] = PoseVelBiasStateWithLin<Scalar>(
+      last_state_t_ns, r.T_w_i_0, r.v_w_0, r.bg, r.ba, true);
+  frame_idx[last_state_t_ns] = frame_count++;
+
+  marg_data.order.abs_order_map[last_state_t_ns] = std::make_pair(0, POSE_VEL_BIAS_SIZE);
+  marg_data.order.total_size = POSE_VEL_BIAS_SIZE;
+  marg_data.order.items = 1;
+
+  initialized = true;
+
+  std::cout << "[VINS init] replay t_0: T_w_i.t=" << r.T_w_i_0.translation().transpose()
+            << " v=" << r.v_w_0.transpose() << std::endl;
+
+  // --- 4. 重放第一帧的 observation (走 measure 的正常流程, 但 meas=null)
+  //       以及后续所有帧
+  in_replay_ = true;
+  bool replay_ok = true;
+  // 第一帧: 需要处理它自己的 landmark 观测 (初始化静态 init 里没做这个)
+  // 调 measure(first.opt_flow, nullptr) 让它走正常 keypoint/triangulation 路径
+  if (!measure(first.opt_flow, nullptr)) {
+    std::cout << "[VINS init] replay failed at first frame" << std::endl;
+    replay_ok = false;
+  }
+
+  // 后续帧
+  for (size_t i = 1; i < buf.size() && replay_ok; ++i) {
+    const auto& e = buf[i];
+    if (!measure(e.opt_flow, e.meas)) {
+      std::cout << "[VINS init] replay failed at frame " << i << std::endl;
+      replay_ok = false;
+      break;
+    }
+  }
+  in_replay_ = false;
+
+  return replay_ok;
+}
+
+// -----------------------------------------------------------------------------
+// applyVinsInitResult —— VINS 初始化成功后把 bg 注入最新的 frame_state
+//
+// 核心约束:
+//   - 已被 BA 线性化 (isLinearized=true) 的 state 是 FEJ marg prior 的锚点,
+//     不能换构造,也不能用 applyInc 改 bg (会破坏 marg prior 一致性)
+//   - **只改最新 frame_state (非 linearized) 的 bg**,通过 applyInc(0..0, δbg, 0)
+//     这是最安全的注入方式. 下一帧的预积分会用这个新 bg 做 bias 线性化点.
+//
+// 为什么不强推 pose/velocity?
+//   VINS 收敛时 BA 已经跑了 25+ 帧,pose/vel 已经收敛到很好的值
+//   强推会跟 marg prior 冲突,得不偿失. bg 是 bias prior 最弱的那维,安全.
+// -----------------------------------------------------------------------------
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::applyVinsInitResult(
+    const typename VioInitializer<Scalar>::Result& r) {
+  if (frame_states.empty()) return;
+
+  // 找最新未 linearized 的 state
+  auto it = frame_states.rbegin();
+  for (; it != frame_states.rend(); ++it) {
+    if (!it->second.isLinearized()) break;
+  }
+  if (it == frame_states.rend()) {
+    std::cout << "[VINS init] all states linearized, skip bg inject" << std::endl;
+    return;
+  }
+
+  // 构造 15 维增量, 只在 bg 槽 (index 9-11) 填差值
+  //   state inc 顺序: [trans(3), rot(3), vel(3), bg(3), ba(3)]
+  using VecNBias = Eigen::Matrix<Scalar, POSE_VEL_BIAS_SIZE, 1>;
+  VecNBias inc = VecNBias::Zero();
+  const Vec3 curr_bg = it->second.getState().bias_gyro;
+  inc.template segment<3>(9) = r.bg - curr_bg;
+
+  it->second.applyInc(inc);
+  std::cout << "[VINS init] bg injected at frame t_ns=" << it->first
+            << "  δbg=" << inc.template segment<3>(9).transpose() << std::endl;
 }
 
 template <class Scalar_>
@@ -624,6 +798,67 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
     }
   }
   opt_flow_meas->input_images->addTime("backend_observations_processed");
+
+  // ============================================================================
+  // VINS-Mono 式动态初始化 (P2.3 终极版) — 缓冲 + 重置 + 重放
+  // ----------------------------------------------------------------------------
+  //   流程:
+  //     COLLECTING: BA 照常跑 (保 marg invariant), 同时 buffer (opt_flow, meas)
+  //                 tracker 跑视觉 pose, VioInitializer 收集
+  //     SUCCESS   : 触发 performVinsReplay:
+  //                   1) 清空全部状态 (frame_states/poses, imu_meas, lmdb, marg_data)
+  //                   2) 用 r.T_w_i_0, r.v_w_0, r.bg 塞 t_0
+  //                   3) 遍历 buffer 调 measure() 重放 (此时 ALIGNED, 走正常路径)
+  //                 相当于把 Basalt 从头 "按正确 bg/g/v 重跑一遍"
+  //     超时      : STATIC_FALLBACK, 清 buffer, 让 Basalt 原生流程继续
+  //
+  //   与 P2.2 (非阻塞 bg-only) 的本质差别:
+  //     - P2.2: 丢掉 r.T_w_i_0 / r.v_0 / r.g_w, 只注入 bg
+  //     - P2.3: 五个量全用,等价于 VINS-Mono 本家的做法 (重放成本换完整修正)
+  // ============================================================================
+  if (!in_replay_ && init_state_ == InitState::COLLECTING && vins_init_ && vis_tracker_) {
+    ++frames_since_init_start_;
+
+    // Buffer 当前帧 (meas 可能为 null — 第一帧)
+    VinitReplayEntry entry;
+    entry.opt_flow = opt_flow_meas;
+    entry.meas = meas ? std::make_shared<IntegratedImuMeasurement<Scalar>>(*meas) : nullptr;
+    vinit_replay_buffer_.push_back(entry);
+
+    auto tr_out = vis_tracker_->addFrame(opt_flow_meas);
+    if (tr_out.ok && meas) {
+      auto imu_copy = std::make_shared<IntegratedImuMeasurement<Scalar>>(*meas);
+      auto st = vins_init_->addFrame(opt_flow_meas->t_ns, tr_out.T_c0_curr,
+                                      tr_out.avg_parallax_px, imu_copy);
+      if (st == VioInitializer<Scalar>::Status::SUCCESS) {
+        const auto& r = vins_init_->getResult();
+        std::cout << "[VINS init] aligned at frame " << frames_since_init_start_
+                  << "  bg=[" << r.bg.transpose() << "]  |g|=" << r.g_w.norm()
+                  << "  replaying " << vinit_replay_buffer_.size() << " frames..."
+                  << std::endl;
+        bool ok = performVinsReplay(r);
+        if (ok) {
+          init_state_ = InitState::ALIGNED;
+          vinit_replay_buffer_.clear();
+          std::cout << "[VINS init] replay complete, state ALIGNED" << std::endl;
+          return true;  // 本帧已在 replay 中处理
+        } else {
+          std::cout << "[VINS init] replay FAILED, fallback to static" << std::endl;
+          init_state_ = InitState::STATIC_FALLBACK;
+          vinit_replay_buffer_.clear();
+          // 不 return: 本帧已经被普通路径跑过 BA, 已经在 state 里, 继续后续流程
+        }
+      }
+    }
+
+    if (init_state_ == InitState::COLLECTING &&
+        frames_since_init_start_ >= max_init_frames_) {
+      init_state_ = InitState::STATIC_FALLBACK;
+      vinit_replay_buffer_.clear();
+      std::cout << "[VINS init] fallback to static init after "
+                << frames_since_init_start_ << " frames" << std::endl;
+    }
+  }
 
   bool success = optimize_and_marg(num_points_connected, lost_landmaks);
   if (!success) return false;

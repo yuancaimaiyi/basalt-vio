@@ -108,6 +108,20 @@ VioConfig::VioConfig() {
   vio_kf_marg_feature_ratio = 0.1;
   vio_kf_marg_criteria = KeyframeMargCriteria::KF_MARG_DEFAULT;
 
+  // VINS-Mono 式动态初始化默认参数 (两场景验证通过):
+  //   MH_05 静态悬停 → fallback 到静态 init  (正确)
+  //   MOO09 updown 晃动 → frame 32 aligned,|g|=9.81  (正确)
+  vinit_enable = true;
+  vinit_min_frames = 10;
+  vinit_max_frames = 60;                     // 30Hz 下 2s / 20Hz 下 3s 等运动窗口
+  vinit_min_avg_parallax_px = 1.5;
+  vinit_min_translation_m = 0.03;
+  vinit_tracker_min_stereo_landmarks = 8;
+  vinit_tracker_min_pnp_landmarks = 6;
+  vinit_tracker_max_depth_m = 20.0;
+  vinit_tracker_huber_px = 2.0;
+  vinit_tracker_outlier_px = 10.0;
+
   mapper_obs_std_dev = 0.25;
   mapper_obs_huber_thresh = 1.5;
   mapper_detection_num_points = 800;
@@ -272,6 +286,18 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_fix_long_term_keyframes));
   ar(CEREAL_NVP(config.vio_kf_marg_feature_ratio));
   ar(CEREAL_NVP(config.vio_kf_marg_criteria));
+
+  // VINS-Mono 式动态初始化 (可选, 缺省时用默认值)
+  try { ar(CEREAL_NVP(config.vinit_enable)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_min_frames)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_max_frames)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_min_avg_parallax_px)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_min_translation_m)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_tracker_min_stereo_landmarks)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_tracker_min_pnp_landmarks)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_tracker_max_depth_m)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_tracker_huber_px)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vinit_tracker_outlier_px)); } catch (...) {}
 
   ar(CEREAL_NVP(config.mapper_obs_std_dev));
   ar(CEREAL_NVP(config.mapper_obs_huber_thresh));

@@ -78,6 +78,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/imu/preintegration.h>
 #include <basalt/utils/vis_matrices.h>
 #include <basalt/utils/time_utils.hpp>
+#include <basalt/vi_estimator/vio_initializer.h>
+#include <basalt/vi_estimator/visual_pose_tracker.h>
 
 #include <basalt/vi_estimator/sqrt_ba_base.h>
 #include <basalt/vi_estimator/vio_estimator.h>
@@ -225,6 +227,16 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   void setMaxStates(size_t val) override { max_states = val; }
   void setMaxKfs(size_t val) override { max_kfs = val; }
 
+  // Apply VINS initializer result to current frame_states.
+  //   P2.2 版本: 仅对最新非 linearized frame 注入 bg (保 marg prior 完整性)
+  void applyVinsInitResult(const typename VioInitializer<Scalar>::Result& r);
+
+  // P2.3 终极版: 完全重置状态, 用 VINS result 作为种子, 重放缓冲帧
+  //   - 调用前: init_state_ == COLLECTING, buffer 已含待重放帧
+  //   - 调用后: 状态重建完毕, init_state_ = ALIGNED
+  //   - 返回 true 表示成功, false 表示重放中途失败 (调用方需 fallback)
+  bool performVinsReplay(const typename VioInitializer<Scalar>::Result& r);
+
   Eigen::aligned_vector<SE3> getFrameStates() const {
     Eigen::aligned_vector<SE3> res;
 
@@ -310,6 +322,28 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   bool initialized;
   bool opt_started;
   bool schedule_reset;
+
+  // VINS-Mono 式动态初始化 (P2 patch)
+  //   状态机: COLLECTING -> ALIGNED (成功) / STATIC_FALLBACK (超时)
+  //   - COLLECTING:    静态 init 已做,但禁 opt_started;tracker + initializer 收集
+  //   - ALIGNED:       initializer 返 SUCCESS, 已对 frame_states 做重力+bg 注入
+  //   - STATIC_FALLBACK: max_init_frames 内未成功,退回原静态 init 行为
+  enum class InitState { COLLECTING, ALIGNED, STATIC_FALLBACK };
+  InitState init_state_ = InitState::COLLECTING;
+  int frames_since_init_start_ = 0;
+  int max_init_frames_ = 60;        // 超过此数退回静态 init (30Hz 下给 ~2s 等运动)
+  std::unique_ptr<VioInitializer<Scalar>> vins_init_;
+  std::unique_ptr<VisualPoseTracker<Scalar>> vis_tracker_;
+
+  // P2.3 (终极版 / full replace): COLLECTING 期间缓冲 (opt_flow, meas) 对
+  //   成功时: 清空状态 -> 用 VINS result 塞 t_0 -> 遍历 buffer 逐帧 measure() 重放
+  //   失败时: 清空 buffer, 让 fallback 后的正常流程接管
+  struct VinitReplayEntry {
+    OpticalFlowResult::Ptr opt_flow;
+    typename IntegratedImuMeasurement<Scalar>::Ptr meas;  // 可为 nullptr (第一帧)
+  };
+  std::deque<VinitReplayEntry> vinit_replay_buffer_;
+  bool in_replay_ = false;          // 重放期间 measure() 不再喂 initializer
 
   VioConfig config;
 

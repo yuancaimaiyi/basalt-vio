@@ -107,6 +107,19 @@ struct VioConfig {
   double vio_kf_marg_feature_ratio;
   KeyframeMargCriteria vio_kf_marg_criteria;  // Keyframe removal criteria
 
+  // VINS-Mono 式动态初始化 (P2 patch)
+  //   enable=false 时整个 patch 不运行, 完全 fallback 到原静态 init
+  bool vinit_enable;
+  int vinit_min_frames;             // VioInitializer 最低攒帧数
+  int vinit_max_frames;             // 超过则 fallback 到静态 init
+  double vinit_min_avg_parallax_px; // 平均视差阈值 (判运动充分性)
+  double vinit_min_translation_m;   // 视觉累积平移阈值 (米)
+  int vinit_tracker_min_stereo_landmarks;  // 第一帧 stereo 三角化最低数
+  int vinit_tracker_min_pnp_landmarks;     // 后续帧 PnP 最低可用数
+  double vinit_tracker_max_depth_m;        // 三角化深度上限 (剔除远景噪声)
+  double vinit_tracker_huber_px;           // PnP Huber 阈值 (像素)
+  double vinit_tracker_outlier_px;         // PnP 残差完全剔除阈值 (像素)
+
   double mapper_obs_std_dev;
   double mapper_obs_huber_thresh;
   int mapper_detection_num_points;
