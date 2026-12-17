@@ -818,6 +818,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
   // ============================================================================
   if (!in_replay_ && init_state_ == InitState::COLLECTING && vins_init_ && vis_tracker_) {
     ++frames_since_init_start_;
+    if (frames_since_init_start_ == 1) {
+      vinit_wall_start_ns_ =
+          std::chrono::steady_clock::now().time_since_epoch().count();
+      vinit_data_start_ns_ = opt_flow_meas->t_ns;
+    }
 
     // Buffer 当前帧 (meas 可能为 null — 第一帧)
     VinitReplayEntry entry;
@@ -832,15 +837,26 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
                                       tr_out.avg_parallax_px, imu_copy);
       if (st == VioInitializer<Scalar>::Status::SUCCESS) {
         const auto& r = vins_init_->getResult();
+        const double data_s = double(opt_flow_meas->t_ns - vinit_data_start_ns_) * 1e-9;
         std::cout << "[VINS init] aligned at frame " << frames_since_init_start_
+                  << "  data_time=" << data_s << "s"
                   << "  bg=[" << r.bg.transpose() << "]  |g|=" << r.g_w.norm()
                   << "  replaying " << vinit_replay_buffer_.size() << " frames..."
                   << std::endl;
+        const int64_t t_replay_start =
+            std::chrono::steady_clock::now().time_since_epoch().count();
         bool ok = performVinsReplay(r);
         if (ok) {
           init_state_ = InitState::ALIGNED;
           vinit_replay_buffer_.clear();
-          std::cout << "[VINS init] replay complete, state ALIGNED" << std::endl;
+          const int64_t t_end =
+              std::chrono::steady_clock::now().time_since_epoch().count();
+          const double wall_total_ms = double(t_end - vinit_wall_start_ns_) * 1e-6;
+          const double replay_ms = double(t_end - t_replay_start) * 1e-6;
+          std::cout << "[VINS init] replay complete, state ALIGNED"
+                    << "  (wall_total=" << wall_total_ms << "ms, "
+                    << "replay=" << replay_ms << "ms, "
+                    << "data_time=" << data_s << "s)" << std::endl;
           return true;  // 本帧已在 replay 中处理
         } else {
           std::cout << "[VINS init] replay FAILED, fallback to static" << std::endl;
@@ -855,8 +871,15 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
         frames_since_init_start_ >= max_init_frames_) {
       init_state_ = InitState::STATIC_FALLBACK;
       vinit_replay_buffer_.clear();
+      const int64_t t_end =
+          std::chrono::steady_clock::now().time_since_epoch().count();
+      const double wall_ms = double(t_end - vinit_wall_start_ns_) * 1e-6;
+      const double data_s =
+          double(opt_flow_meas->t_ns - vinit_data_start_ns_) * 1e-9;
       std::cout << "[VINS init] fallback to static init after "
-                << frames_since_init_start_ << " frames" << std::endl;
+                << frames_since_init_start_ << " frames"
+                << "  (wall=" << wall_ms << "ms, data_time=" << data_s << "s)"
+                << std::endl;
     }
   }
 

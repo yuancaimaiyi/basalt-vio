@@ -332,6 +332,8 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   InitState init_state_ = InitState::COLLECTING;
   int frames_since_init_start_ = 0;
   int max_init_frames_ = 60;        // 超过此数退回静态 init (30Hz 下给 ~2s 等运动)
+  int64_t vinit_wall_start_ns_ = 0; // 第一帧进 COLLECTING 的 wall-clock 时间
+  int64_t vinit_data_start_ns_ = 0; // 第一帧的 data 时间戳 (用于算场景时长)
   std::unique_ptr<VioInitializer<Scalar>> vins_init_;
   std::unique_ptr<VisualPoseTracker<Scalar>> vis_tracker_;
 
