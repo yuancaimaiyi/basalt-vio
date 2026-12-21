@@ -734,16 +734,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
         }
 
         // triangulate
-        //   Snake-SLAM 启发 (vio_tri_best_baseline=true): 扫完所有 obs 配对, 选
-        //   最大基线的那一对. 原 Basalt (false) 是首个 valid 即停, 远点常常拿到
-        //   基线不足的 pair → 深度噪声大. best-baseline 对远点精度明显更稳.
         bool valid_kp = false;
         const Scalar min_triang_distance2 = config.vio_min_triangulation_dist * config.vio_min_triangulation_dist;
-        Vec4 best_tri;
-        best_tri.setZero();
-        Scalar best_baseline2 = min_triang_distance2;  // 严格大于此值才替换
         for (const auto& kv_obs : kp_obs) {
-          if (valid_kp && !config.vio_tri_best_baseline) break;
+          if (valid_kp) break;
           TimeCamId tcido = kv_obs.first;
 
           const Vec2 p0 = opt_flow_meas->keypoints.at(i).at(lm_id).translation().cast<Scalar>();
@@ -762,36 +756,20 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
               getPoseStateWithLin(tcidl.frame_id).getPose().inverse() * getPoseStateWithLin(tcido.frame_id).getPose();
           SE3 T_0_1 = calib.T_i_c[i].inverse() * T_i0_i1 * calib.T_i_c[tcido.cam_id];
 
-          const Scalar baseline2 = T_0_1.translation().squaredNorm();
-          if (baseline2 < min_triang_distance2) continue;
+          if (T_0_1.translation().squaredNorm() < min_triang_distance2) continue;
 
           Vec4 p0_triangulated = triangulate(p0_3d.template head<3>(), p1_3d.template head<3>(), T_0_1);
 
-          if (!p0_triangulated.array().isFinite().all() || p0_triangulated[3] <= 0 ||
-              p0_triangulated[3] >= 3.0)
-            continue;
+          if (p0_triangulated.array().isFinite().all() && p0_triangulated[3] > 0 && p0_triangulated[3] < 3.0) {
+            Landmark<Scalar> lm_pos;
+            lm_pos.host_kf_id = tcidl;
+            lm_pos.direction = StereographicParam<Scalar>::project(p0_triangulated);
+            lm_pos.inv_dist = p0_triangulated[3];
+            lmdb.addLandmark(lm_id, lm_pos);
 
-          if (!config.vio_tri_best_baseline) {
-            // 原 Basalt 行为: 第一个 valid 即用
-            best_tri = p0_triangulated;
-            valid_kp = true;
-            break;
-          }
-          // best-baseline 策略: 更大基线替换
-          if (baseline2 > best_baseline2) {
-            best_baseline2 = baseline2;
-            best_tri = p0_triangulated;
+            num_points_added++;
             valid_kp = true;
           }
-        }
-
-        if (valid_kp) {
-          Landmark<Scalar> lm_pos;
-          lm_pos.host_kf_id = tcidl;
-          lm_pos.direction = StereographicParam<Scalar>::project(best_tri);
-          lm_pos.inv_dist = best_tri[3];
-          lmdb.addLandmark(lm_id, lm_pos);
-          num_points_added++;
         }
 
         if (valid_kp) {

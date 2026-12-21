@@ -46,9 +46,6 @@
         ],
         "config.optical_flow_gyro_reject_px": 10.0,
 
-        "__notes_tri_best_baseline": "三角化配对策略 (实验性, 默认 off). true=扫完所有 obs 取最大基线; false=原 Basalt 首个 valid 停. EuRoC MH_05 实测 true 反而 ATE +10% (老 obs 的 KLT 亚像素漂移在大基线下放大). 远景/航空场景可开启 A/B 自测",
-        "config.vio_tri_best_baseline": false,
-
         "__comment_vio_core": "===== VIO 后端核心 (sqrt-BA + marg prior) =====",
         "config.vio_linearization_type": "ABS_QR",
         "config.vio_sqrt_marg": true,
