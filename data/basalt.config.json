@@ -16,6 +16,22 @@
         "config.optical_flow_matching_guess_type": "REPROJ_AVG_DEPTH",
         "config.optical_flow_matching_default_depth": 2.0,
         "config.optical_flow_image_safe_radius": 0.0,
+        "__section_recall_gyro": "===== Recall (长期找回) + Gyro-driven outlier reject (Snake-SLAM) =====",
+        "__notes_recall_gyro": [
+            "Recall: 跟丢的 landmark 用 backend world pose + 原 patch 重新接上 (遮挡恢复/反复经过同视野场景必开)",
+            "Gyro-reject: 用 backend T_c1_c2 + default_depth 预测像素, KLT 偏离>阈值则剔",
+            "--- 调参速查 ---",
+            "recall_enable                  : 总开关. true 推荐: 遮挡/快速旋转/反复经过. 代价 patch 内存 + 投影开销",
+            "recall_all_cams                : 立体相机单侧遮时另一侧救. 开 recall 时建议 true",
+            "recall_num_points_cell         : recall 也查 cell 容量防堆积. 保持 true",
+            "recall_over_tracking           : true=patch-OF 主 f2f 兜底; false=f2f 主 patch-OF 兜底. 常规 false",
+            "recall_update_patch_viewpoint  : 快速甩头/视角大变时开, 抗 patch drift",
+            "recall_max_patch_dist          : %图像宽. 调大=更远的 landmark 也 recall, 更费算力",
+            "recall_max_patch_norms         : 每层 NCC 残差阈值. 低纹理场景可整体 +20%",
+            "gyro_reject_px                 : 0=禁用, 10=默认, 15-20=剧烈运动, 远景场景需同步调大 default_depth",
+            "--- 搭配建议 ---",
+            "开 recall 后 gyro_reject 可调更严 (7-8px): 激进剔 + recall 兜底捡回"
+        ],
         "config.optical_flow_recall_enable": false,
         "config.optical_flow_recall_all_cams": false,
         "config.optical_flow_recall_num_points_cell": true,
@@ -28,6 +44,7 @@
             0.24,
             0.11
         ],
+        "config.optical_flow_gyro_reject_px": 10.0,
 
         "__comment_vio_core": "===== VIO 后端核心 (sqrt-BA + marg prior) =====",
         "config.vio_linearization_type": "ABS_QR",

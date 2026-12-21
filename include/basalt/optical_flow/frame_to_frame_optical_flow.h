@@ -268,6 +268,16 @@ class FrameToFrameOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
                     transforms->keypoints[i], new_transforms->keypoints[i],
                     new_transforms->tracking_guesses[i],  //
                     new_img_vec->masks.at(i), new_img_vec->masks.at(i), T_c1_c2, i, i);
+
+        // Snake-SLAM 启发: gyro-预测位置 vs KLT 实际位置,  超阈值则剔除
+        //   使用 backend 给的完整 T_c1_c2 (含平移) + 默认深度先验投影
+        //   防御: 若 backend 未给初值 (latest_state->t_ns==0) 跳过, 初期 T_c1_c2
+        //        可能是 identity 会误杀
+        if (config.optical_flow_gyro_reject_px > 0 &&
+            latest_state->t_ns > 0) {
+          filterTracksByRotation(transforms->keypoints[i], new_transforms->keypoints[i],
+                                 T_c1_c2, i);
+        }
       }
       new_img_vec->addTime("frontend_tracking_ended");
 
@@ -667,6 +677,67 @@ class FrameToFrameOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
       Keypoints kpts_no = addPointsForCamera(i);
     }
     transforms->input_images->addTime("frontend_detection_cami_ended");
+  }
+
+  // ==========================================================================
+  // filterTracksByRotation (Snake-SLAM 启发, 2026-12-21 新增)
+  // --------------------------------------------------------------------------
+  //   对单个 cam, 用 backend 预测的 T_c1_c2 把 prev-frame 像素投到 curr-frame
+  //   的"期望位置", 跟 KLT 实际跟出来的位置比对, 像素差 > 阈值 则剔除.
+  //
+  //   用深度先验 (optical_flow_matching_default_depth, 默认 2m) 在 bearing
+  //   方向上放一个"虚拟 landmark", 然后用完整 T_c1_c2 (含 T + R) 投影.
+  //   这样对平移运动也鲁棒, 不像纯旋转预测会在近景误杀.
+  //
+  //   阈值 ~20px 对 640x480 / 1280x800 都合适. 调整通过
+  //   VioConfig::optical_flow_gyro_reject_px (0 = 禁用).
+  // ==========================================================================
+  void filterTracksByRotation(const Keypoints& prev, Keypoints& curr,
+                               const SE3& T_c1_c2, size_t cam_id) const {
+    const Scalar thresh_px = static_cast<Scalar>(config.optical_flow_gyro_reject_px);
+    const Scalar depth_prior = static_cast<Scalar>(config.optical_flow_matching_default_depth);
+    if (depth_prior <= Scalar(0)) return;  // 深度先验未设, 跳过
+
+    using Vec2S = Eigen::Matrix<Scalar, 2, 1>;
+    using Vec3S = Eigen::Matrix<Scalar, 3, 1>;
+    using Vec4S = Eigen::Matrix<Scalar, 4, 1>;
+
+    const SE3 T_c2_c1 = T_c1_c2.inverse();  // prev-cam → curr-cam
+
+    std::vector<KeypointId> to_remove;
+    to_remove.reserve(16);
+
+    for (const auto& [kpid, kp_curr] : curr) {
+      auto it = prev.find(kpid);
+      if (it == prev.end()) continue;  // new keypoint (addPoints 产的), 无 prev
+
+      const Vec2S px_prev = it->second.translation().template cast<Scalar>();
+      const Vec2S px_curr = kp_curr.translation().template cast<Scalar>();
+
+      // prev 像素 → bearing vector (方向)
+      Vec4S bearing_prev;
+      if (!calib.intrinsics[cam_id].unproject(px_prev, bearing_prev)) continue;
+
+      // 沿 bearing 方向放一个"虚拟 landmark"在深度先验处
+      Vec3S p_prev = bearing_prev.template head<3>().normalized() * depth_prior;
+
+      // 变换到 curr-cam 坐标系
+      Vec3S p_curr = T_c2_c1 * p_prev;
+      if (p_curr[2] <= Scalar(1e-3)) continue;  // cheirality 不过, 跳过 (不剔)
+
+      Vec4S p_curr_h;
+      p_curr_h.template head<3>() = p_curr;
+      p_curr_h[3] = Scalar(1);
+
+      Vec2S px_expected;
+      if (!calib.intrinsics[cam_id].project(p_curr_h, px_expected)) continue;
+
+      if ((px_curr - px_expected).norm() > thresh_px) {
+        to_remove.push_back(kpid);
+      }
+    }
+
+    for (KeypointId id : to_remove) curr.erase(id);
   }
 
   void filterPointsForCam(int cam_id) {

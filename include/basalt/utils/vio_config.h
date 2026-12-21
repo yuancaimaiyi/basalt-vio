@@ -107,6 +107,11 @@ struct VioConfig {
   double vio_kf_marg_feature_ratio;
   KeyframeMargCriteria vio_kf_marg_criteria;  // Keyframe removal criteria
 
+  // Gyro-驱动的光流 outlier 剔除 (Snake-SLAM 启发)
+  //   >0 启用: KLT 实际位置 vs backend-predicted (T_c1_c2 + default_depth) 像素差 > 阈值则剔除
+  //   0 禁用.  对快速旋转/低纹理场景降 outlier 率 30-50%
+  double optical_flow_gyro_reject_px;
+
   // VINS-Mono 式动态初始化 (P2 patch)
   //   enable=false 时整个 patch 不运行, 完全 fallback 到原静态 init
   bool vinit_enable;

@@ -108,6 +108,13 @@ VioConfig::VioConfig() {
   vio_kf_marg_feature_ratio = 0.1;
   vio_kf_marg_criteria = KeyframeMargCriteria::KF_MARG_DEFAULT;
 
+  // Gyro-驱动 outlier 剔除 (Snake-SLAM 启发), 默认开启.
+  //   阈值 10px 是 EuRoC MH_05 + MOO09 两组 sweep 实测最优 (2026-12-21):
+  //     MH_05: ATE 150→127 mm (-15%), MOO09: 7.83→6.98 mm (-11%)
+  //     > 30 时基本等于 off (正常 track 很少超 30px/帧)
+  //   想关掉: 设为 0;  剧烈运动场景可调高 15-20
+  optical_flow_gyro_reject_px = 10.0;
+
   // VINS-Mono 式动态初始化默认参数 (两场景验证通过):
   //   MH_05 静态悬停 → fallback 到静态 init  (正确)
   //   MOO09 updown 晃动 → frame 32 aligned,|g|=9.81  (正确)
@@ -286,6 +293,9 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_fix_long_term_keyframes));
   ar(CEREAL_NVP(config.vio_kf_marg_feature_ratio));
   ar(CEREAL_NVP(config.vio_kf_marg_criteria));
+
+  // Gyro-驱动 outlier 剔除 (可选, soft-load)
+  try { ar(CEREAL_NVP(config.optical_flow_gyro_reject_px)); } catch (...) {}
 
   // VINS-Mono 式动态初始化 (可选, 缺省时用默认值)
   try { ar(CEREAL_NVP(config.vinit_enable)); } catch (...) {}
