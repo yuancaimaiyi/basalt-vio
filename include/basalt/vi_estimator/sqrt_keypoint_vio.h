@@ -198,6 +198,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
 
   void debug_finalize() override;
 
+  // Expose summed per-frame stats (e.g. "measure", "optimize") for report formatting.
+  const ExecutionStats* get_summed_stats() const override { return &stats_sums_; }
+
   void logMargNullspace();
   Eigen::VectorXd checkMargNullspace() const;
   Eigen::VectorXd checkMargEigenvalues() const;

@@ -66,13 +66,17 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //   只读纯 VIO 路径的话，GUI (run_ui / draw_* / log_*) 可以跳过。
 // =====================================================================================
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <thread>
 
 #include <magic_enum.hpp>
@@ -227,9 +231,18 @@ struct basalt_vio_ui : vis::VIOUIBase {
   std::string result_path;
   bool trajectory_groundtruth = false;
   bool print_queue = false;
+  bool emit_report = false;  // --report: print clean one-page summary at end
   std::chrono::high_resolution_clock::time_point time_start;
   bool aborted = false;
   bool initially_aligned = false;
+
+  // Resource usage captures (for --report)
+  struct rusage ru_start_{};
+  uint64_t rapl_pkg_start_uj_ = 0;
+  bool rapl_available_ = false;              // Intel RAPL energy integration
+  double battery_p_start_mw_ = 0;            // sampled instantaneous draw at start
+  std::vector<double> battery_samples_mw_;   // periodic samples during run (optional)
+  bool battery_available_ = false;           // /sys/class/power_supply usable
 
   thread feed_images_thread;
   thread feed_imu_thread;
@@ -284,6 +297,148 @@ struct basalt_vio_ui : vis::VIOUIBase {
     }
   };
 
+  // ---- Report helpers -------------------------------------------------
+  //
+  // Power measurement is intentionally cross-platform:
+  //
+  //   1. Intel RAPL (x86 desktop dev):
+  //        /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj
+  //        Usually root-only; `sudo chmod +r` on the energy_uj file enables it.
+  //
+  //   2. Battery current × voltage (Android / XR2 Gen2 AR glasses / mobile Linux):
+  //        /sys/class/power_supply/{battery,BAT*}/{current_now,voltage_now}
+  //        Readable from adb shell on most Android devices without root.
+  //        current_now is uA (negative when discharging, absolute value is draw).
+  //        voltage_now is uV. P_mW ≈ |I_uA| * V_uV / 1e9
+  //
+  //   3. N/A: neither source available → print hint, skip power line.
+  //
+  static uint64_t read_rapl_pkg_uj() {
+    std::ifstream f("/sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj");
+    if (!f.is_open()) return 0;
+    uint64_t v = 0;
+    f >> v;
+    return v;
+  }
+
+  // Scan common /sys/class/power_supply paths; return instantaneous power draw in mW
+  // (absolute value, positive = discharging). Returns 0 if no readable source.
+  static double read_battery_power_mw() {
+    static const std::vector<std::string> bases = {
+        "/sys/class/power_supply/battery", "/sys/class/power_supply/Battery", "/sys/class/power_supply/BAT0",
+        "/sys/class/power_supply/BAT1",    "/sys/class/power_supply/bms"};
+    for (const auto& base : bases) {
+      std::ifstream fi(base + "/current_now"), fv(base + "/voltage_now");
+      if (!fi.is_open() || !fv.is_open()) continue;
+      long long i_ua = 0, v_uv = 0;
+      fi >> i_ua;
+      fv >> v_uv;
+      if (v_uv <= 0) continue;
+      double p_mw = std::abs(static_cast<double>(i_ua)) * static_cast<double>(v_uv) / 1.0e9;
+      if (p_mw > 0 && p_mw < 50000.0 /*50W sanity cap*/) return p_mw;
+    }
+    return 0;
+  }
+
+  // Simple percentile over an already-collected sample (clones to allow sort).
+  static double percentile(std::vector<double> v, double p) {
+    if (v.empty()) return 0.0;
+    size_t n = v.size();
+    size_t idx = std::min(n - 1, size_t(p * (n - 1)));
+    std::nth_element(v.begin(), v.begin() + idx, v.end());
+    return v[idx];
+  }
+
+  void print_report_block(double wall_sec, double data_sec, double ate_m) {
+    // Pull per-frame measure/optimize series from the estimator.
+    // ExecutionStats stores durations in SECONDS; the "ms" format tag only
+    // controls display scaling. Convert to ms here for reporting.
+    std::vector<double> measure_ms, optimize_ms;
+    const auto* es = vio->get_summed_stats();
+    if (es) {
+      measure_ms = es->get_values("measure");
+      optimize_ms = es->get_values("optimize");
+      for (auto& v : measure_ms) v *= 1000.0;
+      for (auto& v : optimize_ms) v *= 1000.0;
+    }
+
+    auto stats_of = [](const std::vector<double>& v) {
+      struct {
+        double mean = 0, max = 0, p50 = 0, p95 = 0, p99 = 0;
+        size_t n = 0;
+      } s;
+      s.n = v.size();
+      if (v.empty()) return s;
+      s.mean = std::accumulate(v.begin(), v.end(), 0.0) / v.size();
+      s.max = *std::max_element(v.begin(), v.end());
+      s.p50 = percentile(v, 0.50);
+      s.p95 = percentile(v, 0.95);
+      s.p99 = percentile(v, 0.99);
+      return s;
+    };
+    auto ms = stats_of(measure_ms);
+    auto os = stats_of(optimize_ms);
+
+    struct rusage ru_end{};
+    getrusage(RUSAGE_SELF, &ru_end);
+    auto tv_diff = [](const timeval& a, const timeval& b) {
+      return (a.tv_sec - b.tv_sec) + (a.tv_usec - b.tv_usec) * 1e-6;
+    };
+    double cpu_user = tv_diff(ru_end.ru_utime, ru_start_.ru_utime);
+    double cpu_sys = tv_diff(ru_end.ru_stime, ru_start_.ru_stime);
+    double cpu_total = cpu_user + cpu_sys;
+    // maxrss is in KB on Linux
+    double rss_peak_mb = ru_end.ru_maxrss / 1024.0;
+
+    double energy_j = 0, avg_w = 0;
+    std::string power_source = "N/A";
+    if (rapl_available_) {
+      uint64_t end_uj = read_rapl_pkg_uj();
+      if (end_uj > rapl_pkg_start_uj_) {
+        energy_j = (end_uj - rapl_pkg_start_uj_) * 1e-6;
+        avg_w = wall_sec > 0 ? energy_j / wall_sec : 0;
+        power_source = "RAPL pkg";
+      }
+    } else if (battery_available_) {
+      // Sample end power, approximate avg as (start + end) / 2 and integrate.
+      double p_end_mw = read_battery_power_mw();
+      double p_avg_mw = (battery_p_start_mw_ + p_end_mw) * 0.5;
+      avg_w = p_avg_mw / 1000.0;
+      energy_j = avg_w * wall_sec;
+      power_source = "battery ΔI·V";
+    }
+
+    double speedup = data_sec > 0 ? data_sec / wall_sec : 0;
+    size_t num_frames = ms.n > 0 ? ms.n : vio_t_ns.size();
+
+    std::cout << "\n"
+              << "========== VIO Run Report ==========\n";
+    std::cout << " Frames        : " << num_frames << "\n";
+    std::cout << fmt::format(" Wall / Data   : {:.2f}s / {:.2f}s  (speedup {:.2f}x)\n", wall_sec, data_sec, speedup);
+    if (ms.n > 0) {
+      std::cout << fmt::format(" Frame latency : mean {:.2f} ms  p50 {:.2f}  p95 {:.2f}  p99 {:.2f}  max {:.2f}\n",
+                               ms.mean, ms.p50, ms.p95, ms.p99, ms.max);
+    }
+    if (os.n > 0) {
+      std::cout << fmt::format(" Optimize      : mean {:.2f} ms  p95 {:.2f}  max {:.2f}  ({} iters)\n", os.mean, os.p95,
+                               os.max, os.n);
+    }
+    std::cout << fmt::format(" CPU time      : user {:.2f}s  sys {:.2f}s  total {:.2f}s  (= {:.1f}x wall, ~threads busy)\n",
+                             cpu_user, cpu_sys, cpu_total, wall_sec > 0 ? cpu_total / wall_sec : 0);
+    std::cout << fmt::format(" Peak RSS      : {:.1f} MB\n", rss_peak_mb);
+    if (energy_j > 0) {
+      std::cout << fmt::format(" Power         : {:.1f} J over {:.1f}s  =  avg {:.2f} W   [source: {}]\n", energy_j,
+                               wall_sec, avg_w, power_source);
+    } else {
+      std::cout << " Power         : N/A  (x86: chmod +r /sys/class/powercap/intel-rapl/*/energy_uj;"
+                   "  ARM/Android: expose /sys/class/power_supply/battery/{current,voltage}_now)\n";
+    }
+    if (ate_m >= 0) {
+      std::cout << fmt::format(" ATE (SVD)     : {:.3f} m  ({} associations)\n", ate_m, vio_t_w_i.size());
+    }
+    std::cout << "====================================\n";
+  }
+
   // 核心入口：parse CLI → 装载 calib/config/dataset → 建前端+后端 →
   //        挂队列 → 起线程 → 跑 UI。读这一个函数就看懂了整个程序的组装逻辑。
   int start(int argc, char** argv) {
@@ -316,6 +471,7 @@ struct basalt_vio_ui : vis::VIOUIBase {
     app.add_option("--use-double", use_double, "Use double not float.");
     app.add_option("--deterministic", deterministic, "Make the pipeline output reproducible (some performance impact)");
     app.add_option("--max-frames", max_frames, "Limit number of frames to process from dataset (0 means unlimited)");
+    app.add_option("--report", emit_report, "Print a one-page reportable summary at the end (wall, latency, CPU, memory, ATE, warnings)");
 
     try {
       app.parse(argc, argv);
@@ -480,6 +636,15 @@ struct basalt_vio_ui : vis::VIOUIBase {
     }
 
     time_start = std::chrono::high_resolution_clock::now();
+
+    // Capture baseline resource usage for the --report block.
+    if (emit_report) {
+      getrusage(RUSAGE_SELF, &ru_start_);
+      rapl_pkg_start_uj_ = read_rapl_pkg_uj();
+      rapl_available_ = (rapl_pkg_start_uj_ != 0);
+      battery_p_start_mw_ = read_battery_power_mw();
+      battery_available_ = (battery_p_start_mw_ > 0);
+    }
 
     // record if we close the GUI before VIO is finished.
     aborted = false;
@@ -897,6 +1062,13 @@ struct basalt_vio_ui : vis::VIOUIBase {
 
       double avg = double(total) / double(keypoint_lifespans.size());
       std::cout << "Average track length: " << avg << " frames\n";
+    }
+
+    // --report: one-page reportable summary (wall / latency / CPU / RSS / power / ATE).
+    // Safe on both x86 (Intel RAPL) and ARM/Android (battery current×voltage).
+    if (emit_report) {
+      double data_sec = vio_t_ns.empty() ? 0.0 : (vio_t_ns.back() - vio_t_ns.front()) * 1e-9;
+      print_report_block(duration_total, data_sec, ate_rmse);
     }
   }
 

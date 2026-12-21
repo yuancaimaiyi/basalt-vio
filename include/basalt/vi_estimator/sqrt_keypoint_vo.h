@@ -188,6 +188,7 @@ class SqrtKeypointVoEstimator : public VioEstimatorBase, public SqrtBundleAdjust
   Sophus::SE3d getT_w_i_init() override { return T_w_i_init.template cast<double>(); }
 
   void debug_finalize() override;
+  const ExecutionStats* get_summed_stats() const override { return &stats_sums_; }
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 

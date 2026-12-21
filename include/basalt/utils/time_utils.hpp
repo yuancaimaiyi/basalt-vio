@@ -136,6 +136,15 @@ class ExecutionStats {
 
   bool save_json(const std::string& path) const;
 
+  // Simple getter for report-style aggregation; returns empty vector if the key
+  // doesn't exist or the stored data is not a plain double vector.
+  std::vector<double> get_values(const std::string& name) const {
+    auto it = stats_.find(name);
+    if (it == stats_.end()) return {};
+    if (!std::holds_alternative<std::vector<double>>(it->second.data_)) return {};
+    return std::get<std::vector<double>>(it->second.data_);
+  }
+
  private:
   std::unordered_map<std::string, Meta> stats_;
   std::vector<std::string> order_;

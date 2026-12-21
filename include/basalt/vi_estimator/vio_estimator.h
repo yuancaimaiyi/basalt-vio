@@ -38,6 +38,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/optical_flow/optical_flow.h>
 #include <basalt/utils/imu_types.h>
+#include <basalt/utils/time_utils.hpp>
 #include <basalt/utils/vis_matrices.h>
 #include <basalt/linearization/landmark_block.hpp>
 
@@ -135,6 +136,9 @@ class VioEstimatorBase {
   virtual void takeLongTermKeyframe(){};
 
   virtual inline void debug_finalize() {}
+
+  // Per-frame summed timing stats for report formatting (empty default).
+  virtual inline const ExecutionStats* get_summed_stats() const { return nullptr; }
 
   virtual Sophus::SE3d getT_w_i_init() = 0;
 
