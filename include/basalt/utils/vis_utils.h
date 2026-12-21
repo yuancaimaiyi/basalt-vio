@@ -34,6 +34,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <deque>
+
 #include <Eigen/Dense>
 
 #include <pangolin/display/image_view.h>
@@ -258,7 +260,13 @@ struct VIOUIBase {
   Calibration<double> calib;
   OpticalFlowBase::Ptr opt_flow;
   VioEstimatorBase::Ptr vio;
-  // TODO: Make vis_map into a queue that stores a range of frames, even in realtime mode
+  // Rolling window: 保留最近 vis_map_max_size 帧的可视化数据, 其余驱逐.
+  //   每帧 VioVisualizationData 包含 stereo 图像 + 全部 landmark 投影, 10-20 MB/帧.
+  //   不限大小时跑长数据 (>1500 帧 @ 640x480 stereo) 必 OOM.
+  //   副作用: GUI time-scrub 回看只能到 vis_map_max_size 帧之前.
+  //   0 = 无限保留 (原 Basalt 行为, 仅短序列使用)
+  size_t vis_map_max_size = 500;
+  std::deque<int64_t> vis_map_ts_order;  // sidecar FIFO for O(1) oldest eviction
   unordered_map<int64_t, VioVisualizationData::Ptr> vis_map;
 
   Var<int> show_frame{"ui.show_frame", 0, META_FLAG_READONLY};

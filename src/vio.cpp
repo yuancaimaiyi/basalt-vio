@@ -448,6 +448,13 @@ struct basalt_vio_ui : vis::VIOUIBase {
           if (!data) break;
 
           vis_map[data->t_ns] = data;
+          vis_map_ts_order.push_back(data->t_ns);
+          // Rolling window 驱逐: 防止长数据 OOM, 每帧 vis data ~10-20 MB
+          while (vis_map_max_size > 0 && vis_map_ts_order.size() > vis_map_max_size) {
+            int64_t ts_evict = vis_map_ts_order.front();
+            vis_map_ts_order.pop_front();
+            vis_map.erase(ts_evict);
+          }
           log_vis_data(data);
           try_to_initially_align(data);
           // NOTE: keyframe_idx is only filled when the UI is enabled
