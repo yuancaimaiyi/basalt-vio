@@ -112,6 +112,14 @@ struct VioConfig {
   //   0 禁用.  对快速旋转/低纹理场景降 outlier 率 30-50%
   double optical_flow_gyro_reject_px;
 
+  // 三角化配对策略 (Snake-SLAM / COLMAP post-triangulation 启发, 实验性)
+  //   true  = 扫完所有 obs 对取最大基线 (远景/航空场景理论上更稳)
+  //   false = 原 Basalt 行为, 首个 valid 停 (map 顺序=最老 obs 先, 已被 BA 反复优化)
+  //   默认 false: 2026-12-21 EuRoC MH_05 实测 true 反而 ATE +10%
+  //   (推测最老 obs 累积 KLT 亚像素漂移, 大基线放大漂移误差 > 基线增益)
+  //   远景/室外/航拍场景可开启后 A/B 评估
+  bool vio_tri_best_baseline;
+
   // VINS-Mono 式动态初始化 (P2 patch)
   //   enable=false 时整个 patch 不运行, 完全 fallback 到原静态 init
   bool vinit_enable;

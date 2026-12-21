@@ -115,6 +115,10 @@ VioConfig::VioConfig() {
   //   想关掉: 设为 0;  剧烈运动场景可调高 15-20
   optical_flow_gyro_reject_px = 10.0;
 
+  // 三角化配对策略: 默认 false 保留 Basalt "first valid" 行为
+  //   (EuRoC MH_05 实测 true 反而 ATE +10%, 原因见 vio_config.h 注释)
+  vio_tri_best_baseline = false;
+
   // VINS-Mono 式动态初始化默认参数 (两场景验证通过):
   //   MH_05 静态悬停 → fallback 到静态 init  (正确)
   //   MOO09 updown 晃动 → frame 32 aligned,|g|=9.81  (正确)
@@ -296,6 +300,9 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
 
   // Gyro-驱动 outlier 剔除 (可选, soft-load)
   try { ar(CEREAL_NVP(config.optical_flow_gyro_reject_px)); } catch (...) {}
+
+  // 三角化配对策略 (可选, soft-load)
+  try { ar(CEREAL_NVP(config.vio_tri_best_baseline)); } catch (...) {}
 
   // VINS-Mono 式动态初始化 (可选, 缺省时用默认值)
   try { ar(CEREAL_NVP(config.vinit_enable)); } catch (...) {}
