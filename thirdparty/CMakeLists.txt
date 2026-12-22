@@ -19,12 +19,12 @@ if(ANDROID)
   endmacro()
 endif()
 add_subdirectory(basalt-headers EXCLUDE_FROM_ALL)
-if(ANDROID)
-  # Restore default add_subdirectory for the remainder of this file.
-  macro(add_subdirectory)
-    _add_subdirectory(${ARGN})
-  endmacro()
-endif()
+# NOTE: 原本这里有一段 "if(ANDROID) 重定义 add_subdirectory 回默认" 的 "restore" 块,
+#   但 CMake 宏重定义规则下它会自我递归 (v2.body 调 _add_subdirectory = v1, v1 再调
+#   _add_subdirectory = v1 本身, 无限循环). 因为 v1 的 blas/lapack filter 本来就会把
+#   其它子目录透传, 干脆不 restore —— 后续所有 add_subdirectory 都用 v1, 效果一样.
+#   (之前没暴露是因为 Android 侧从未 add_subdirectory(opengv) 或 Pangolin, v2 从未
+#    被实际触发.)
 
 if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
   add_subdirectory(ros EXCLUDE_FROM_ALL)
@@ -97,28 +97,22 @@ endif()
 #set_target_properties(pangolin PROPERTIES
 #  CXX_STANDARD 17)
 
-# check here the directories for the pangolin and opengv targets, and
-# confirm that the eigen-related include dirs match.
-if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
-  foreach(_target opengv pangolin)
-    get_target_property(_include_dirs ${_target} INTERFACE_INCLUDE_DIRECTORIES)
-    foreach(_dir IN LISTS _include_dirs)
-      if("${_dir}" MATCHES ".*/eigen3?(/unsupported)?$")
-        if(NOT _dir MATCHES "^${EIGEN3_INCLUDE_DIR}.*")
-
-        endif()
-      endif()
-    endforeach()
-  endforeach()
-endif()
-
-# opengv and pangolin assume that eigen is found outside the source
-# directory and thus include it in INTERFACE_INCLUDE_DIRECTORIES,
-# which makes cmake complain that that property contains paths in the
-# source folder. Thus, we update the property to only include these
-# eigen paths in the "BUILD_INTERFACE" (not "INSTALL").
-if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY AND EIGEN3_INCLUDE_DIR MATCHES "^${CMAKE_SOURCE_DIR}.*")
-  foreach(_target opengv pangolin)
+# opengv 和 pangolin 把 eigen include path (在 submodule 源码树内) 写进了
+# INTERFACE_INCLUDE_DIRECTORIES, cmake 会报 "contains path prefixed in source dir".
+# 用 $<BUILD_INTERFACE:...> wrap 让它只在 build 期生效.
+#
+# 需要对每个存在的 target 跑一遍:
+#   - opengv: BASALT_WITH_MAPPER=ON 时存在 (包括 Android)
+#   - pangolin: 只在 desktop (NOT SHARED_LIBRARY_ONLY) 存在
+if(EIGEN3_INCLUDE_DIR MATCHES "^${CMAKE_SOURCE_DIR}.*")
+  set(_eigen_patch_targets)
+  if(BASALT_WITH_MAPPER AND TARGET opengv)
+    list(APPEND _eigen_patch_targets opengv)
+  endif()
+  if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY AND TARGET pangolin)
+    list(APPEND _eigen_patch_targets pangolin)
+  endif()
+  foreach(_target ${_eigen_patch_targets})
     get_target_property(_include_dirs ${_target} INTERFACE_INCLUDE_DIRECTORIES)
     set(_include_dirs_new "")
     foreach(_dir IN LISTS _include_dirs)

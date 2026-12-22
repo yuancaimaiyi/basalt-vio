@@ -307,7 +307,11 @@ if(ANDROID)
   set(TBB_STRICT OFF CACHE BOOL "" FORCE)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   add_subdirectory(thirdparty/oneTBB EXCLUDE_FROM_ALL)
-  add_library(TBB::tbb ALIAS tbb)
+  # NOTE: oneTBB 自身在 src/tbb/CMakeLists.txt:49 已 add_library(TBB::tbb ALIAS tbb),
+  #   再创建一次会 ERROR. 之前 Basalt 版本可能跟 oneTBB 对不上, 现在跟新版 oneTBB 无需再建.
+  if(NOT TARGET TBB::tbb)
+    add_library(TBB::tbb ALIAS tbb)
+  endif()
 elseif(WIN32)
   find_package(TBB CONFIG REQUIRED)
 else()
