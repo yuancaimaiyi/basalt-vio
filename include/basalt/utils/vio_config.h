@@ -128,6 +128,16 @@ struct VioConfig {
   int mapper_online_queue_capacity;
   bool mapper_online_rollback_on_divergence;
 
+  // Loop closure (SLAM 完整性, 消 session 内累积漂)
+  //   mode: 0=off, 1=trajectory+KLT (轻量, 小场景 <30m), 2=HashBow+descriptor (大场景)
+  //   注意: mapper 消漂 ≠ VIO 实时 pose 消漂 (Basalt 单向数据流; 详见 SNAKE_PATCH doc)
+  //   触发: 每新 KF 都试一次 (ORB-SLAM3 风格, O(1) 查询开销)
+  //   阈值: candidate 时间间隔 / 距离 / inlier 最小数, 均可调
+  int mapper_online_loop_mode;              // 0=off, 1=A(trajectory+KLT), 2=B(descriptor+bow)
+  double mapper_online_loop_min_time_gap_s; // 两 KF 时间间隔下限, 防相邻伪 loop
+  double mapper_online_loop_max_dist_m;     // 距离判据 (轨迹模式), 建议 1-3m
+  int mapper_online_loop_min_klt_inliers;   // KLT 验证 inlier 最小数
+
 
   // VINS-Mono 式动态初始化 (P2 patch)
   //   enable=false 时整个 patch 不运行, 完全 fallback 到原静态 init

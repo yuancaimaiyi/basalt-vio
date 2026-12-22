@@ -85,6 +85,11 @@ class OnlineSparseMapper {
     size_t max_kfs = 5000;
     size_t queue_capacity = 64;
     bool rollback_on_divergence = true;
+    // Loop closure
+    int loop_mode = 0;                    // 0=off 1=trajectory+KLT 2=HashBow (TODO)
+    double loop_min_time_gap_s = 20.0;    // KF 间最小时间 (防 adjacent 伪 loop)
+    double loop_max_dist_m = 1.0;         // mode=1 的距离判据
+    int loop_min_klt_inliers = 30;        // KLT 验证最小 inlier 数
   };
 
   // 从 VioConfig 的 mapper_online_* 字段抽取 ResolvedConfig.
@@ -189,6 +194,13 @@ class OnlineSparseMapper {
   void restore_mapper_state();
   void update_cached_snapshot();
   SparseMap build_snapshot_locked() const;  // 无锁调用, 需外层持锁
+
+  // Loop closure (Path A: trajectory + KLT verification)
+  void try_loop_close();              // 每张新 KF 调一次, 内部按 mode 路由
+  int klt_verify_pair(int64_t new_t, int64_t old_t) const;  // 返回 KLT inlier 数
+
+  int64_t last_loop_close_t_ = 0;     // 冷却时间戳 (防连续闭环)
+  size_t num_loops_closed_ = 0;       // 统计
 };
 
 }  // namespace basalt

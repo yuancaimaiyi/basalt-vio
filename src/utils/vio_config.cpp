@@ -126,6 +126,12 @@ VioConfig::VioConfig() {
   mapper_online_queue_capacity = 64;
   mapper_online_rollback_on_divergence = true;
 
+  // Loop closure 默认关 (Phase 1 完成后用户按场景开 mode=1)
+  mapper_online_loop_mode = 0;
+  mapper_online_loop_min_time_gap_s = 20.0;
+  mapper_online_loop_max_dist_m = 1.0;
+  mapper_online_loop_min_klt_inliers = 30;
+
   // VINS-Mono 式动态初始化默认参数 (两场景验证通过):
   //   MH_05 静态悬停 → fallback 到静态 init  (正确)
   //   MOO09 updown 晃动 → frame 32 aligned,|g|=9.81  (正确)
@@ -315,6 +321,10 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   try { ar(CEREAL_NVP(config.mapper_online_max_kfs)); } catch (...) {}
   try { ar(CEREAL_NVP(config.mapper_online_queue_capacity)); } catch (...) {}
   try { ar(CEREAL_NVP(config.mapper_online_rollback_on_divergence)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_loop_mode)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_loop_min_time_gap_s)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_loop_max_dist_m)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_loop_min_klt_inliers)); } catch (...) {}
 
 
   // VINS-Mono 式动态初始化 (可选, 缺省时用默认值)

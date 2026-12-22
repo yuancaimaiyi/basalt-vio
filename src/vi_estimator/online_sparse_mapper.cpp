@@ -15,6 +15,9 @@
 #include <iostream>
 #include <sstream>
 
+#include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
+
 #include <basalt/vi_estimator/nfr_mapper.h>
 
 namespace {
@@ -52,6 +55,10 @@ OnlineSparseMapper::ResolvedConfig OnlineSparseMapper::resolve_config(const VioC
   r.max_kfs = static_cast<size_t>(std::max(1, c.mapper_online_max_kfs));
   r.queue_capacity = static_cast<size_t>(std::max(1, c.mapper_online_queue_capacity));
   r.rollback_on_divergence = c.mapper_online_rollback_on_divergence;
+  r.loop_mode = c.mapper_online_loop_mode;
+  r.loop_min_time_gap_s = c.mapper_online_loop_min_time_gap_s;
+  r.loop_max_dist_m = c.mapper_online_loop_max_dist_m;
+  r.loop_min_klt_inliers = c.mapper_online_loop_min_klt_inliers;
   return r;
 }
 
@@ -296,6 +303,9 @@ void OnlineSparseMapper::worker_loop() {
     mapper_->addMargData(data);
     num_consumed_.fetch_add(1);
 
+    // Loop closure 尝试 (每新 MargData 处理完, 对应新 KF 进入 frame_poses)
+    try_loop_close();
+
     kfs_since_last_optim_++;
     if (kfs_since_last_optim_ >= cfg_.optim_every_n_kf) {
       kfs_since_last_optim_ = 0;
@@ -475,6 +485,133 @@ void OnlineSparseMapper::restore_mapper_state() {
   }
   mapper_->getFramePoses() = backup_->frame_poses_snapshot;
   // lmdb 不还原: 若上次 pipeline 跑成功过, 它还在; 否则也没事, 下次重跑.
+}
+
+// ---------------------------------------------------------------------------
+// Loop closure Path A: trajectory + KLT verification
+//
+// 每张新 KF 调一次 (worker_loop 的数据路径末尾):
+//   1. 查所有历史 KF, 筛出 "时间足够远 + 距离足够近" 的候选
+//   2. KLT 从新 KF 图像向候选图像 track, 看 inlier 数
+//   3. 够 inlier 则加一条 RelPoseFactor (T 用 VIO 估的, 虽不准但闭环拓扑够消漂)
+//   4. 冷却 30s 避免连续闭环
+//
+// 注意: 此修正只改 **mapper 的** frame_poses, 不改 VIO 实时 pose.
+//       AR 显示仍走 VIO 原始 pose, 不跳帧.
+// ---------------------------------------------------------------------------
+void OnlineSparseMapper::try_loop_close() {
+  if (cfg_.loop_mode == 0) return;  // off
+  if (cfg_.loop_mode != 1) {
+    // mode=2 (HashBow) TODO Phase 2
+    return;
+  }
+
+  const auto& poses = mapper_->getFramePoses();
+  if (poses.size() < 2) return;
+
+  auto newest = poses.rbegin();
+  int64_t new_t = newest->first;
+  Eigen::Vector3d new_pos = newest->second.getPose().translation();
+
+  // 冷却: 距上次闭环不到 30s 不再触发 (防连闭环刷屏)
+  constexpr int64_t kCooldownNs = 30LL * 1000000000LL;
+  if (last_loop_close_t_ > 0 && new_t - last_loop_close_t_ < kCooldownNs) return;
+
+  const int64_t kMinTimeGapNs =
+      static_cast<int64_t>(cfg_.loop_min_time_gap_s * 1e9);
+  const double kMaxDistM = cfg_.loop_max_dist_m;
+  const int kMinKltInliers = cfg_.loop_min_klt_inliers;
+
+  // 遍历历史 KF 找候选
+  for (const auto& kv : poses) {
+    int64_t old_t = kv.first;
+    if (new_t - old_t < kMinTimeGapNs) continue;
+    Eigen::Vector3d old_pos = kv.second.getPose().translation();
+    double dist = (new_pos - old_pos).norm();
+    if (dist > kMaxDistM) continue;
+
+    // 几何可信度 OK, 用 KLT 验证视觉对应.
+    int inliers = klt_verify_pair(new_t, old_t);
+    if (inliers < kMinKltInliers) continue;
+
+    // 构造 loop constraint. T_i_j 用 VIO 当前估计 —— 虽然自身带漂移,
+    // 但闭环图的**拓扑**才是消漂的关键 (多条边自洽强迫平均化).
+    Sophus::SE3d T_w_new = newest->second.getPose();
+    Sophus::SE3d T_w_old = kv.second.getPose();
+    Sophus::SE3d T_new_old = T_w_new.inverse() * T_w_old;
+
+    RelPoseFactor f;
+    f.t_i_ns = new_t;
+    f.t_j_ns = old_t;
+    f.T_i_j = T_new_old;
+    f.cov_inv = Sophus::Matrix6d::Identity() * 100.0;  // 中等信心, 可 config 调
+    mapper_->rel_pose_factors.push_back(f);
+
+    num_loops_closed_++;
+    last_loop_close_t_ = new_t;
+
+    std::cerr << "[Loop] #" << num_loops_closed_ << " closed " << new_t << " ↔ " << old_t
+              << " (dist=" << dist << "m, KLT inliers=" << inliers << ")" << std::endl;
+
+    // 不立刻 optimize —— 下次 optim_every_n_kf 窗口时自然跑到.
+    return;
+  }
+}
+
+int OnlineSparseMapper::klt_verify_pair(int64_t new_t, int64_t old_t) const {
+  auto new_it = mapper_->img_data.find(new_t);
+  auto old_it = mapper_->img_data.find(old_t);
+  if (new_it == mapper_->img_data.end() || old_it == mapper_->img_data.end()) return 0;
+
+  const auto& new_img_data = new_it->second->img_data;
+  const auto& old_img_data = old_it->second->img_data;
+  if (new_img_data.empty() || old_img_data.empty()) return 0;
+  if (!new_img_data[0].img || !old_img_data[0].img) return 0;
+
+  const auto& new_raw = *new_img_data[0].img;
+  const auto& old_raw = *old_img_data[0].img;
+
+  // uint16 → uint8 (Basalt 内部存 16-bit, OpenCV KLT 要 8-bit)
+  cv::Mat new_cv(new_raw.h, new_raw.w, CV_8U);
+  cv::Mat old_cv(old_raw.h, old_raw.w, CV_8U);
+  {
+    uint8_t* d1 = new_cv.ptr<uint8_t>();
+    const uint16_t* s1 = new_raw.ptr;
+    for (size_t i = 0; i < new_raw.size(); i++) d1[i] = s1[i] >> 8;
+    uint8_t* d2 = old_cv.ptr<uint8_t>();
+    const uint16_t* s2 = old_raw.ptr;
+    for (size_t i = 0; i < old_raw.size(); i++) d2[i] = s2[i] >> 8;
+  }
+
+  // 新 KF 上检一批 Shi-Tomasi 角点 (轻量, 比 FAST 稳)
+  std::vector<cv::Point2f> new_pts;
+  cv::goodFeaturesToTrack(new_cv, new_pts, 100, 0.01, 8);
+  if (new_pts.size() < 30) return 0;  // 本来角点就不够, 不用 track 了
+
+  // KLT 新 → 老
+  std::vector<cv::Point2f> old_pts;
+  std::vector<uchar> status;
+  std::vector<float> err;
+  cv::calcOpticalFlowPyrLK(new_cv, old_cv, new_pts, old_pts, status, err,
+                           cv::Size(21, 21), 3);
+
+  // Forward-Backward consistency: 老 → 新 回验证
+  std::vector<cv::Point2f> back_pts;
+  std::vector<uchar> status_back;
+  std::vector<float> err_back;
+  cv::calcOpticalFlowPyrLK(old_cv, new_cv, old_pts, back_pts, status_back, err_back,
+                           cv::Size(21, 21), 3);
+
+  int inliers = 0;
+  constexpr float kFBThresh = 1.5f;  // forward-backward 像素误差阈值
+  for (size_t i = 0; i < status.size(); i++) {
+    if (!status[i] || !status_back[i]) continue;
+    float dx = back_pts[i].x - new_pts[i].x;
+    float dy = back_pts[i].y - new_pts[i].y;
+    if (dx * dx + dy * dy < kFBThresh * kFBThresh) inliers++;
+  }
+
+  return inliers;
 }
 
 // ---------------------------------------------------------------------------

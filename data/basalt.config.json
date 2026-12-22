@@ -72,6 +72,20 @@
         "config.mapper_online_queue_capacity": 64,
         "config.mapper_online_rollback_on_divergence": true,
 
+        "__notes_mapper_online_loop": [
+            "Loop closure (SLAM 消累积漂, 本期 Path A 实现)",
+            "mode = 0 (off) / 1 (trajectory+KLT, 小场景<30m) / 2 (HashBow+descriptor, Phase 2 TODO)",
+            "注意: 只改 mapper 最终地图, VIO 实时 pose 不受影响 (单向数据流)",
+            "判据: 时间间隔 > min_time_gap_s && 距离 < max_dist_m && KLT inliers >= min_klt_inliers",
+            "小场景 (PuttView green 10m): 默认 1m / 20s / 30 inliers 够",
+            "中场景 (30m): max_dist_m 调到 2-3m",
+            "大场景 (>50m, VIO 漂移超 1m): 此 Path A 失效, 要上 Path B (mode=2)"
+        ],
+        "config.mapper_online_loop_mode": 0,
+        "config.mapper_online_loop_min_time_gap_s": 20.0,
+        "config.mapper_online_loop_max_dist_m": 1.0,
+        "config.mapper_online_loop_min_klt_inliers": 30,
+
         "__comment_vio_core": "===== VIO 后端核心 (sqrt-BA + marg prior) =====",
         "config.vio_linearization_type": "ABS_QR",
         "config.vio_sqrt_marg": true,
