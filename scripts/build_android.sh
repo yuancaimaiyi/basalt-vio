@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
-# One-shot cross-compile of libbasalt.so for Android.
+# One-shot cross-compile for Android.
+# Builds:
+#   libbasalt.so          : vit_tracker interface (轻量)
+#   libbasalt_bridge.so   : Unity P/Invoke 完整 C ABI (VIO + Mapper)
 #
 # Required environment variables:
 #   ANDROID_NDK          Path to Android NDK (r20b and newer both work).
 #   OPENCV_ANDROID_SDK   Path to extracted OpenCV-android-sdk/ directory.
 #
 # Optional:
-#   ABI        Target ABI (default: arm64-v8a).
-#   API        Minimum Android API level (default: 24, i.e. Android 7.0).
-#   BUILD_DIR  Output directory (default: build-android-${ABI}).
+#   ABI             Target ABI (default: arm64-v8a).
+#   API             Minimum Android API level (default: 24, i.e. Android 7.0).
+#   BUILD_DIR       Output directory (default: build-android-${ABI}).
+#   WITH_MAPPER     ON/OFF (default: ON). 控制是否编译 NfrMapper + OnlineSparseMapper.
+#                   需要 opengv submodule 已 init (默认子模块一起拉).
+#                   OFF 得到 VIO-only 极简构建 (.so 更小, mapper APIs 返回 -2).
 #
 # Usage from a fresh clone:
 #   git submodule update --init --recursive
 #   export ANDROID_NDK=/path/to/android-ndk
 #   export OPENCV_ANDROID_SDK=/path/to/OpenCV-android-sdk
 #   bash scripts/build_android.sh
+#
+#   # 或 VIO-only 极简构建:
+#   WITH_MAPPER=OFF bash scripts/build_android.sh
 
 set -euo pipefail
 
@@ -26,6 +35,7 @@ cd "$REPO_ROOT"
 ABI="${ABI:-arm64-v8a}"
 API="${API:-24}"
 BUILD_DIR="${BUILD_DIR:-build-android-${ABI}}"
+WITH_MAPPER="${WITH_MAPPER:-ON}"
 
 # ---- sanity checks -----------------------------------------------------------
 
@@ -77,8 +87,12 @@ if [[ ! -f "$OPENCV_ANDROID_SDK/sdk/native/libs/$ABI/libopencv_java4.so" ]]; the
 fi
 
 # Verify submodules are initialized. Spot-check the two Android-specific ones
-# plus basalt-headers (always needed).
-for sub in thirdparty/fmt thirdparty/oneTBB thirdparty/basalt-headers; do
+# plus basalt-headers (always needed) + opengv (if WITH_MAPPER=ON).
+REQUIRED_SUBMODULES=(thirdparty/fmt thirdparty/oneTBB thirdparty/basalt-headers)
+if [[ "$WITH_MAPPER" == "ON" ]]; then
+  REQUIRED_SUBMODULES+=(thirdparty/opengv)
+fi
+for sub in "${REQUIRED_SUBMODULES[@]}"; do
   if [[ ! -f "$sub/CMakeLists.txt" ]]; then
     cat >&2 <<EOF
 ERROR: Submodule '$sub' is not initialized.
@@ -95,11 +109,12 @@ done
 # ---- configure & build -------------------------------------------------------
 
 echo "=== Basalt Android build ==="
-echo "  NDK:      $ANDROID_NDK"
-echo "  OpenCV:   $OPENCV_ANDROID_SDK"
-echo "  ABI:      $ABI"
-echo "  API:      android-$API"
-echo "  Output:   $BUILD_DIR/"
+echo "  NDK:         $ANDROID_NDK"
+echo "  OpenCV:      $OPENCV_ANDROID_SDK"
+echo "  ABI:         $ABI"
+echo "  API:         android-$API"
+echo "  Output:      $BUILD_DIR/"
+echo "  WITH_MAPPER: $WITH_MAPPER"
 echo
 
 cmake -S . -B "$BUILD_DIR" \
@@ -109,31 +124,40 @@ cmake -S . -B "$BUILD_DIR" \
   -DANDROID_STL=c++_shared \
   -DCMAKE_BUILD_TYPE=Release \
   -DBASALT_BUILD_SHARED_LIBRARY_ONLY=ON \
+  -DBASALT_WITH_MAPPER="$WITH_MAPPER" \
   -DBASALT_INSTANTIATIONS_FLOAT=ON \
   -DBASALT_INSTANTIATIONS_DOUBLE=OFF \
   -DOpenCV_DIR="$OPENCV_ANDROID_SDK/sdk/native/jni"
 
 cmake --build "$BUILD_DIR" -j"$(nproc)"
 
-# ---- summary + stripped artifact --------------------------------------------
+# ---- summary + stripped artifacts -------------------------------------------
 
-LIB="$BUILD_DIR/libbasalt.so"
 STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/aarch64-linux-android/bin/strip"
 
-if [[ ! -f "$LIB" ]]; then
-  echo "ERROR: expected output not found: $LIB" >&2
-  exit 1
+echo
+echo "=== Built artifacts ==="
+for LIB in "$BUILD_DIR/libbasalt.so" "$BUILD_DIR/libbasalt_bridge.so"; do
+  if [[ ! -f "$LIB" ]]; then
+    echo "  WARNING: $LIB not produced" >&2
+    continue
+  fi
+  echo "  Unstripped: $LIB ($(du -h "$LIB" | cut -f1))"
+  file "$LIB" | sed 's/^/     /'
+  if [[ -x "$STRIP" ]]; then
+    STRIPPED="${LIB%.so}_stripped.so"
+    "$STRIP" -o "$STRIPPED" "$LIB"
+    echo "  Stripped:   $STRIPPED ($(du -h "$STRIPPED" | cut -f1))"
+  fi
+done
+
+if [[ ! -x "$STRIP" ]]; then
+  echo
+  echo "  (strip tool not found at $STRIP; run strip manually before shipping)"
 fi
 
 echo
-echo "=== Built ==="
-echo "  Unstripped: $LIB ($(du -h "$LIB" | cut -f1))"
-file "$LIB" | sed 's/^/  /'
-
-if [[ -x "$STRIP" ]]; then
-  STRIPPED="${LIB%.so}_stripped.so"
-  "$STRIP" -o "$STRIPPED" "$LIB"
-  echo "  Stripped:   $STRIPPED ($(du -h "$STRIPPED" | cut -f1))"
-else
-  echo "  (strip tool not found at $STRIP; produce stripped version manually)"
-fi
+echo "=== 下一步 ==="
+echo "  复制 libbasalt_bridge.so 到 Unity 工程:"
+echo "    <Unity>/Assets/Plugins/Android/libs/$ABI/libbasalt_bridge.so"
+echo "  见 basalt-notes/UNITY_BRIDGE_ZH.md 第六节."
