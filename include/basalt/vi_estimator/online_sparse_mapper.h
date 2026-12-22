@@ -195,12 +195,19 @@ class OnlineSparseMapper {
   void update_cached_snapshot();
   SparseMap build_snapshot_locked() const;  // 无锁调用, 需外层持锁
 
-  // Loop closure (Path A: trajectory + KLT verification)
-  void try_loop_close();              // 每张新 KF 调一次, 内部按 mode 路由
-  int klt_verify_pair(int64_t new_t, int64_t old_t) const;  // 返回 KLT inlier 数
+  // Loop closure (Path A: trajectory + KLT + 5-point RANSAC)
+  void try_loop_close();
+  // KLT 验证 + 可选输出匹配点对 (给 RANSAC 用).
+  int klt_verify_pair(int64_t new_t, int64_t old_t,
+                       std::vector<Eigen::Vector2d>* out_new_px = nullptr,
+                       std::vector<Eigen::Vector2d>* out_old_px = nullptr) const;
+  // 5-point RANSAC 从 2D-2D 匹配算几何相对 pose. 返回 inlier 数, 填 T_new_old (unit t).
+  int estimate_rel_pose_ransac(const std::vector<Eigen::Vector2d>& new_px,
+                                const std::vector<Eigen::Vector2d>& old_px,
+                                Sophus::SE3d* T_new_old_cam) const;
 
-  int64_t last_loop_close_t_ = 0;     // 冷却时间戳 (防连续闭环)
-  size_t num_loops_closed_ = 0;       // 统计
+  int64_t last_loop_close_t_ = 0;
+  size_t num_loops_closed_ = 0;
 };
 
 }  // namespace basalt

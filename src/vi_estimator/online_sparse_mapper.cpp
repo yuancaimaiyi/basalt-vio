@@ -18,6 +18,11 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
+#include <opengv/relative_pose/CentralRelativeAdapter.hpp>
+#include <opengv/relative_pose/methods.hpp>
+#include <opengv/sac/Ransac.hpp>
+#include <opengv/sac_problems/relative_pose/CentralRelativePoseSacProblem.hpp>
+
 #include <basalt/vi_estimator/nfr_mapper.h>
 
 namespace {
@@ -352,11 +357,12 @@ void OnlineSparseMapper::do_incremental_optim() {
   }
 
   try {
-    CoutSilencer silence;  // 屏蔽 NfrMapper 内部 LM 刷屏
+    // 注意: 不在 incremental_optim 里用 CoutSilencer. worker 线程里切换 std::cout.rdbuf()
+    //   是全局副作用, 会吞掉主线程此时打印的 ATE / Total runtime 等输出.
+    //   NfrMapper 内部 LM 日志刷屏接受, 需要可以后续用 verbosity flag 替代.
     if (cfg_.live_landmarks) {
       std::cerr << "[OnlineSparseMapper] live pipeline @ " << n_kfs << " KFs..." << std::endl;
       // 关键: 清 lmdb, 否则每次 setup_opt 都 addLandmark, 累积 N 次重复点.
-      // (这是点云"杂乱满屏"的根因; 修复前 267 KF 累积 500k+ landmark 多是副本.)
       mapper_->lmdb.clear();
       mapper_->feature_corners.clear();
       mapper_->feature_matches.clear();
@@ -500,11 +506,8 @@ void OnlineSparseMapper::restore_mapper_state() {
 //       AR 显示仍走 VIO 原始 pose, 不跳帧.
 // ---------------------------------------------------------------------------
 void OnlineSparseMapper::try_loop_close() {
-  if (cfg_.loop_mode == 0) return;  // off
-  if (cfg_.loop_mode != 1) {
-    // mode=2 (HashBow) TODO Phase 2
-    return;
-  }
+  if (cfg_.loop_mode == 0) return;
+  if (cfg_.loop_mode != 1) return;  // mode=2 (Path B) TODO
 
   const auto& poses = mapper_->getFramePoses();
   if (poses.size() < 2) return;
@@ -513,16 +516,13 @@ void OnlineSparseMapper::try_loop_close() {
   int64_t new_t = newest->first;
   Eigen::Vector3d new_pos = newest->second.getPose().translation();
 
-  // 冷却: 距上次闭环不到 30s 不再触发 (防连闭环刷屏)
   constexpr int64_t kCooldownNs = 30LL * 1000000000LL;
   if (last_loop_close_t_ > 0 && new_t - last_loop_close_t_ < kCooldownNs) return;
 
-  const int64_t kMinTimeGapNs =
-      static_cast<int64_t>(cfg_.loop_min_time_gap_s * 1e9);
+  const int64_t kMinTimeGapNs = static_cast<int64_t>(cfg_.loop_min_time_gap_s * 1e9);
   const double kMaxDistM = cfg_.loop_max_dist_m;
   const int kMinKltInliers = cfg_.loop_min_klt_inliers;
 
-  // 遍历历史 KF 找候选
   for (const auto& kv : poses) {
     int64_t old_t = kv.first;
     if (new_t - old_t < kMinTimeGapNs) continue;
@@ -530,35 +530,63 @@ void OnlineSparseMapper::try_loop_close() {
     double dist = (new_pos - old_pos).norm();
     if (dist > kMaxDistM) continue;
 
-    // 几何可信度 OK, 用 KLT 验证视觉对应.
-    int inliers = klt_verify_pair(new_t, old_t);
-    if (inliers < kMinKltInliers) continue;
+    // Step 1: KLT 验证 + 收集 inlier 点对
+    std::vector<Eigen::Vector2d> new_px, old_px;
+    int klt_inliers = klt_verify_pair(new_t, old_t, &new_px, &old_px);
+    if (klt_inliers < kMinKltInliers) continue;
 
-    // 构造 loop constraint. T_i_j 用 VIO 当前估计 —— 虽然自身带漂移,
-    // 但闭环图的**拓扑**才是消漂的关键 (多条边自洽强迫平均化).
+    // Step 2: 5-point RANSAC 几何估计 T_new_old (cam frame, translation up to scale)
+    Sophus::SE3d T_new_old_cam;
+    int ransac_inliers = estimate_rel_pose_ransac(new_px, old_px, &T_new_old_cam);
+    if (ransac_inliers < 15) {
+      std::cerr << "[Loop] candidate " << new_t << " ↔ " << old_t
+                << " KLT ok (" << klt_inliers << ") but RANSAC weak (" << ransac_inliers
+                << "), skip" << std::endl;
+      continue;
+    }
+
+    // Step 3: 从 cam frame 转换到 body frame; translation 从 VIO 借 scale.
+    //   T_new_old (body) = T_i_c * T_cnew_cold * T_c_i
+    //   注意 opengv 输出的 T 已经是 T_cold_cnew (bearings1=old, bearings2=new convention)
+    //   所以 T_cnew_cold = T_new_old_cam.inverse()
+    Sophus::SE3d T_i_c = mapper_->calib.T_i_c[0].template cast<double>();
+    Sophus::SE3d T_cnew_cold = T_new_old_cam.inverse();
+    Sophus::SE3d T_new_old_body = T_i_c * T_cnew_cold * T_i_c.inverse();
+
+    // Scale: opengv 的 translation 是单位向量, scale 用 VIO 估的距离
     Sophus::SE3d T_w_new = newest->second.getPose();
     Sophus::SE3d T_w_old = kv.second.getPose();
-    Sophus::SE3d T_new_old = T_w_new.inverse() * T_w_old;
+    Sophus::SE3d T_new_old_vio = T_w_new.inverse() * T_w_old;
+    double vio_scale = T_new_old_vio.translation().norm();
 
+    Eigen::Vector3d t_dir = T_new_old_body.translation().normalized();
+    // 方向符号: opengv RANSAC 已做 cheirality check, 一般正确, 但 VIO 估计方向
+    // 近似时做个 dot 检查兜底
+    if (t_dir.dot(T_new_old_vio.translation().normalized()) < 0) t_dir = -t_dir;
+    T_new_old_body.translation() = t_dir * vio_scale;
+
+    // Step 4: 构造 loop factor, cov_inv 比 VIO odometry 高一两个量级 (几何估计更准)
     RelPoseFactor f;
     f.t_i_ns = new_t;
     f.t_j_ns = old_t;
-    f.T_i_j = T_new_old;
-    f.cov_inv = Sophus::Matrix6d::Identity() * 100.0;  // 中等信心, 可 config 调
+    f.T_i_j = T_new_old_body;
+    f.cov_inv = Sophus::Matrix6d::Identity() * 10000.0;  // 高信心, 压过 odometry
     mapper_->rel_pose_factors.push_back(f);
 
     num_loops_closed_++;
     last_loop_close_t_ = new_t;
 
+    Eigen::Vector3d delta = T_new_old_body.translation() - T_new_old_vio.translation();
     std::cerr << "[Loop] #" << num_loops_closed_ << " closed " << new_t << " ↔ " << old_t
-              << " (dist=" << dist << "m, KLT inliers=" << inliers << ")" << std::endl;
-
-    // 不立刻 optimize —— 下次 optim_every_n_kf 窗口时自然跑到.
+              << " (dist=" << dist << "m, KLT=" << klt_inliers << ", RANSAC=" << ransac_inliers
+              << ", geom-vio δ=" << delta.norm() * 1000 << "mm)" << std::endl;
     return;
   }
 }
 
-int OnlineSparseMapper::klt_verify_pair(int64_t new_t, int64_t old_t) const {
+int OnlineSparseMapper::klt_verify_pair(int64_t new_t, int64_t old_t,
+                                        std::vector<Eigen::Vector2d>* out_new_px,
+                                        std::vector<Eigen::Vector2d>* out_old_px) const {
   auto new_it = mapper_->img_data.find(new_t);
   auto old_it = mapper_->img_data.find(old_t);
   if (new_it == mapper_->img_data.end() || old_it == mapper_->img_data.end()) return 0;
@@ -608,10 +636,61 @@ int OnlineSparseMapper::klt_verify_pair(int64_t new_t, int64_t old_t) const {
     if (!status[i] || !status_back[i]) continue;
     float dx = back_pts[i].x - new_pts[i].x;
     float dy = back_pts[i].y - new_pts[i].y;
-    if (dx * dx + dy * dy < kFBThresh * kFBThresh) inliers++;
+    if (dx * dx + dy * dy < kFBThresh * kFBThresh) {
+      inliers++;
+      if (out_new_px && out_old_px) {
+        out_new_px->emplace_back(new_pts[i].x, new_pts[i].y);
+        out_old_px->emplace_back(old_pts[i].x, old_pts[i].y);
+      }
+    }
   }
 
   return inliers;
+}
+
+int OnlineSparseMapper::estimate_rel_pose_ransac(
+    const std::vector<Eigen::Vector2d>& new_px,
+    const std::vector<Eigen::Vector2d>& old_px,
+    Sophus::SE3d* T_new_old_cam) const {
+  if (new_px.size() < 10 || new_px.size() != old_px.size()) return 0;
+
+  // 把像素 unproject 为 bearing vectors (走 Basalt 的相机模型, 兼容任意模型包括 fisheye)
+  opengv::bearingVectors_t bearings_old, bearings_new;
+  bearings_old.reserve(new_px.size());
+  bearings_new.reserve(new_px.size());
+  for (size_t i = 0; i < new_px.size(); i++) {
+    Eigen::Vector4d b_new_4, b_old_4;
+    bool v1 = mapper_->calib.intrinsics[0].unproject(new_px[i], b_new_4);
+    bool v2 = mapper_->calib.intrinsics[0].unproject(old_px[i], b_old_4);
+    if (!v1 || !v2) continue;
+    bearings_new.push_back(b_new_4.head<3>().normalized());
+    bearings_old.push_back(b_old_4.head<3>().normalized());
+  }
+  if (bearings_new.size() < 10) return 0;
+
+  // STEWENIUS 5-point RANSAC (bearings1=old 对应 frame 1, bearings2=new 对应 frame 2)
+  //   opengv 输出 T_f1_f2 = T_cold_cnew (把 cnew 的 3D 点转到 cold 坐标系)
+  opengv::relative_pose::CentralRelativeAdapter adapter(bearings_old, bearings_new);
+  opengv::sac::Ransac<opengv::sac_problems::relative_pose::CentralRelativePoseSacProblem> ransac;
+  auto prob = std::make_shared<opengv::sac_problems::relative_pose::CentralRelativePoseSacProblem>(
+      adapter, opengv::sac_problems::relative_pose::CentralRelativePoseSacProblem::STEWENIUS);
+  ransac.sac_model_ = prob;
+  // threshold: 1 - cos(angular_thresh). 0.5° 角度阈值 ≈ 3.8e-5
+  ransac.threshold_ = 1.0 - std::cos(0.5 * M_PI / 180.0);
+  ransac.max_iterations_ = 200;
+
+  if (!ransac.computeModel()) return 0;
+  if (ransac.inliers_.size() < 10) return static_cast<int>(ransac.inliers_.size());
+
+  // 非线性 refine (提升精度; 仅用 inliers)
+  adapter.sett12(ransac.model_coefficients_.topRightCorner<3, 1>());
+  adapter.setR12(ransac.model_coefficients_.topLeftCorner<3, 3>());
+  auto refined = opengv::relative_pose::optimize_nonlinear(adapter, ransac.inliers_);
+
+  // T_cold_cnew: translation 已 normalize (essential matrix 本来就是 up-to-scale)
+  *T_new_old_cam = Sophus::SE3d(refined.topLeftCorner<3, 3>(),
+                                refined.topRightCorner<3, 1>().normalized());
+  return static_cast<int>(ransac.inliers_.size());
 }
 
 // ---------------------------------------------------------------------------
