@@ -57,9 +57,13 @@
             "max_kfs              : KF 上限 OOM 保护, <=10 分钟 scan 建议 5000",
             "queue_capacity       : VIO→Mapper 队列容量, 满时 push 阻塞 VIO",
             "rollback_on_divergence: BA 发散时回滚到上次 snapshot (推荐 true)",
-            "--- 典型配置 ---",
-            "产品眼镜部署: enable_at_start=false (API enable), live_landmarks=true (用户看点云), rollback=true",
-            "benchmark/dev: live_landmarks=false (省 CPU 跑久一点)"
+            "--- 按 scan 时长的典型配置 ---",
+            "<= 2 分钟 (<120 KFs): live_landmarks=true  optim_every_n_kf=20  (现默认, 产品典型)",
+            ">= 3 分钟 (>200 KFs): live_landmarks=false optim_every_n_kf=50  (live 版 pipeline 耗时>周期, 会阻塞 VIO; 改 pose-only, finalize 时再出完整地图)",
+            ">= 10 分钟          : 同上 + 考虑分段 scan (enable→disable→enable), 避免 NfrMapper 单次 batch 太大",
+            "--- 诊断 ---",
+            "rollback 日志反复出现 → BA 发散, 多半是 KF 数超 200 的 live 模式, 换 pose-only 即可",
+            "VIO 变卡 → queue 阻塞, 调大 queue_capacity 或关 live_landmarks"
         ],
         "config.mapper_online_enable_at_start": false,
         "config.mapper_online_live_landmarks": true,
