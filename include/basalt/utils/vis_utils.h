@@ -359,9 +359,9 @@ struct VIOUIBase {
   Var<bool> follow{"ui.follow", true, true};
   Button reset_state_btn{"ui.Reset State", [this]() { reset_state(); }};
 
-  vector<Var<bool>*> menus{&features_menu, &highlights_menu, &blocks_menu, &keyframe_menu,
+  vector<Var<bool>*> menus{&features_menu, &highlights_menu, &blocks_menu, &keyframe_menu, &mapper_menu,
                            &image_menu,    &guesses_menu,    &curves_menu};
-  vector<string> menus_str{"features_menu", "highlights_menu", "blocks_menu", "keyframe_menu",
+  vector<string> menus_str{"features_menu", "highlights_menu", "blocks_menu", "keyframe_menu", "mapper_menu",
                            "image_menu",    "guesses_menu",    "curves_menu", "trajectory_menu"};
 
   virtual VioVisualizationData::Ptr get_curr_vis_data() = 0;
