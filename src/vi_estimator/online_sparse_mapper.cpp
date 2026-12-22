@@ -198,6 +198,32 @@ SparseMap OnlineSparseMapper::get_map() const {
   return cached_snapshot_;
 }
 
+size_t OnlineSparseMapper::get_keyframe_positions(double* out_xyz, size_t max_n) const {
+  if (!out_xyz || max_n == 0) return 0;
+  std::lock_guard<std::mutex> lk(snapshot_mutex_);
+  size_t n = std::min(max_n, cached_snapshot_.keyframes.size());
+  for (size_t i = 0; i < n; ++i) {
+    const auto& t = cached_snapshot_.keyframes[i].T_w_i.translation();
+    out_xyz[3 * i + 0] = t.x();
+    out_xyz[3 * i + 1] = t.y();
+    out_xyz[3 * i + 2] = t.z();
+  }
+  return n;
+}
+
+size_t OnlineSparseMapper::get_landmark_positions(double* out_xyz, size_t max_n) const {
+  if (!out_xyz || max_n == 0) return 0;
+  std::lock_guard<std::mutex> lk(snapshot_mutex_);
+  size_t n = std::min(max_n, cached_snapshot_.landmarks.size());
+  for (size_t i = 0; i < n; ++i) {
+    const auto& p = cached_snapshot_.landmarks[i].position_world;
+    out_xyz[3 * i + 0] = p.x();
+    out_xyz[3 * i + 1] = p.y();
+    out_xyz[3 * i + 2] = p.z();
+  }
+  return n;
+}
+
 // ---------------------------------------------------------------------------
 // Worker loop
 // ---------------------------------------------------------------------------
@@ -471,15 +497,26 @@ SparseMap OnlineSparseMapper::build_snapshot_locked() const {
 
   // Landmarks: 复用 BundleAdjustmentBase::get_current_points 直接拿世界坐标.
   //   内部走 lmdb.getHostKfs() → unproject(direction)/inv_dist → T_w_c → p_world
+  //
+  //   过滤 NaN/Inf: 退化 landmark (depth 极近或极远) 通过 unproject/inv_dist 可能产生
+  //   非有限值. 这些不是有用数据, 且会污染 JSON (JSON 不支持 inf/nan).
   Eigen::aligned_vector<Eigen::Vector3d> pts;
   std::vector<int> ids;
   mapper_->template get_current_points<double>(pts, ids);
   m.landmarks.reserve(pts.size());
+  size_t dropped = 0;
   for (size_t i = 0; i < pts.size(); ++i) {
+    if (!pts[i].allFinite()) {
+      dropped++;
+      continue;
+    }
     SparseMap::Landmark lm;
     lm.id = ids[i];
     lm.position_world = pts[i];
     m.landmarks.push_back(lm);
+  }
+  if (dropped > 0) {
+    // 不打 cerr (snapshot 可能高频刷新, 避免刷屏). 如需诊断调成 if (dropped>100) 打一次.
   }
 
   return m;

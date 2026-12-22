@@ -132,6 +132,17 @@ class OnlineSparseMapper {
   // 返回"最近一次 optim 结束时"的地图副本.
   SparseMap get_map() const;
 
+  // 轻量接口 (Unity 热力图/C-ABI 友好): 填入 KF 的 (x, y, z) 到用户预分配 buffer.
+  //   - out_xyz: 必须有 max_n * 3 个 double 空间
+  //   - 返回实际写入的 KF 数 (<= max_n)
+  //   - 零拷贝, 一次 mutex, 比 get_map() 快得多, 适合 30Hz 轮询
+  size_t get_keyframe_positions(double* out_xyz, size_t max_n) const;
+
+  // 同上, 批量返回 landmark 世界坐标. 用于 Unity 点云渲染.
+  //   - 已过滤 NaN/Inf
+  //   - 返回实际写入数 (<= max_n, 多余截断)
+  size_t get_landmark_positions(double* out_xyz, size_t max_n) const;
+
   // ---- 持久化 (D5-A+D) -------------------------------------------------
   bool save_json(const std::string& path) const;
   static std::optional<SparseMap> load_json(const std::string& path);
