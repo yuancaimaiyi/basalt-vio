@@ -43,6 +43,13 @@ typedef void* BasaltHandle;
 BasaltHandle basalt_create(const char* config_path, const char* calib_path);
 void basalt_destroy(BasaltHandle h);
 
+// basalt_set_num_threads: 限制 TBB 并行线程数 (全局, 影响所有 Basalt 实例).
+//   XR2 Gen2 推荐 4 (1 Prime + 3 Perf, 留 1 Perf + 3 E 给 Unity/系统/热预算).
+//   必须在 basalt_create() 之前调用. 0 或负数 = 不限 (TBB 抢满 hardware_concurrency,
+//   在眼镜上会 thermal throttle, 强烈不推荐).
+//   返回 0 成功, <0 错误.
+int basalt_set_num_threads(int n);
+
 // VIO 主循环控制 (init 后自动启动; 这些是额外控制)
 // 返回 0 成功, <0 错误码
 int basalt_vio_reset(BasaltHandle h);     // 丢所有 VIO 状态重新 init (如跟丢)

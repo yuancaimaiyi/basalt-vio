@@ -16,6 +16,8 @@
 #include <Eigen/Core>
 #include <sophus/se3.hpp>
 
+#include <tbb/global_control.h>
+
 #include <basalt/calibration/calibration.hpp>
 #include <basalt/image/image.h>
 #include <basalt/io/dataset_io.h>   // ImageData, Calibration JSON loader
@@ -38,6 +40,9 @@ namespace {
 struct BridgeContext {
   basalt::VioConfig config;
   basalt::Calibration<double> calib;
+
+  // TBB 全局线程数限制 (眼镜必备, 否则 TBB 抢满 8 核 → thermal throttle → 反而更慢)
+  std::unique_ptr<tbb::global_control> tbb_limit;
 
   basalt::OpticalFlowBase::Ptr opt_flow;
   basalt::VioEstimatorBase::Ptr vio;
@@ -170,6 +175,20 @@ inline basalt::ImageData make_image_data(const uint8_t* pixels, int w, int h, in
 // ---------------------------- C ABI 实现 --------------------------------
 
 extern "C" {
+
+// 全局 TBB 线程限制 (必须在任何 BridgeContext 之前设).
+// 多次调用覆盖上次; destroy 不会重置.
+static std::unique_ptr<tbb::global_control> g_tbb_limit;
+static std::mutex g_tbb_limit_mutex;
+
+int basalt_set_num_threads(int n) {
+  if (n <= 0) return -1;
+  std::lock_guard<std::mutex> lk(g_tbb_limit_mutex);
+  g_tbb_limit = std::make_unique<tbb::global_control>(
+      tbb::global_control::max_allowed_parallelism,
+      static_cast<size_t>(n));
+  return 0;
+}
 
 BasaltHandle basalt_create(const char* config_path, const char* calib_path) {
   auto* c = new BridgeContext();
