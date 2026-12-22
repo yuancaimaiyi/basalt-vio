@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <basalt/optical_flow/optical_flow.h>
 #include <basalt/utils/vis_utils.h>
+#include <basalt/vi_estimator/online_sparse_mapper.h>
 #include <pangolin/gl/glfont.h>
 #include <pangolin/var/var.h>
 
@@ -162,6 +163,68 @@ bool VIOUIBase::take_ltkf() {
 bool VIOUIBase::reset_state() {
   vio->scheduleResetState();
   return true;
+}
+
+// ---------- Online sparse mapper 可视化 (W3) ----------
+// 控制按钮委托给 mapper. 若 mapper 不活, 无操作.
+
+void VIOUIBase::mapper_enable() {
+  if (auto m = online_mapper_ref.lock()) m->enable();
+}
+
+void VIOUIBase::mapper_disable() {
+  if (auto m = online_mapper_ref.lock()) m->disable();
+}
+
+void VIOUIBase::mapper_finalize() {
+  if (auto m = online_mapper_ref.lock()) m->finalize();
+}
+
+void VIOUIBase::mapper_poll_and_refresh_cache() {
+  auto m = online_mapper_ref.lock();
+  if (!m) return;
+
+  // 每 10 帧刷新一次 (3Hz @ 30Hz 主循环).
+  if (++mapper_viz_poll_counter < 10) return;
+  mapper_viz_poll_counter = 0;
+
+  SparseMap snap = m->get_map();
+  mapper_viz_cache.landmarks_world.clear();
+  mapper_viz_cache.landmarks_world.reserve(snap.landmarks.size());
+  for (const auto& lm : snap.landmarks) {
+    mapper_viz_cache.landmarks_world.push_back(lm.position_world);
+  }
+  mapper_viz_cache.keyframes.clear();
+  mapper_viz_cache.keyframes.reserve(snap.keyframes.size());
+  for (const auto& kf : snap.keyframes) {
+    mapper_viz_cache.keyframes.emplace_back(kf.t_ns, kf.T_w_i);
+  }
+  mapper_viz_cache.state = static_cast<int>(m->state());
+  mapper_viz_cache.num_consumed = snap.num_marg_frames_consumed;
+
+  // 刷 UI 标签
+  const char* state_names[] = {"IDLE", "RUNNING", "PAUSED", "FINALIZED"};
+  int s = std::clamp(mapper_viz_cache.state, 0, 3);
+  mapper_state_lbl = state_names[s];
+  mapper_kfs_lbl = static_cast<int>(mapper_viz_cache.keyframes.size());
+  mapper_lms_lbl = static_cast<int>(mapper_viz_cache.landmarks_world.size());
+  mapper_consumed_lbl = static_cast<int>(mapper_viz_cache.num_consumed);
+}
+
+void VIOUIBase::draw_mapper_overlay() {
+  // Landmarks: 深灰色小点, 和 VIO 滑窗内粉色点 (cur_vis_data->points) 区分
+  if (show_mapper_landmarks && !mapper_viz_cache.landmarks_world.empty()) {
+    glPointSize(2);
+    glColor3ub(80, 80, 80);  // 深灰
+    pangolin::glDrawPoints(mapper_viz_cache.landmarks_world);
+  }
+
+  // Keyframe poses: 淡蓝小坐标轴
+  if (show_mapper_kfs && !mapper_viz_cache.keyframes.empty()) {
+    for (const auto& [t_ns, T_w_i] : mapper_viz_cache.keyframes) {
+      pangolin::glDrawAxis(T_w_i.matrix(), 0.03);  // 比 VIO 的 0.05 小一号
+    }
+  }
 }
 
 void VIOUIBase::do_show_flow(size_t cam_id) {

@@ -512,6 +512,7 @@ if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/io/marg_data_io.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/vis_utils.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/nfr_mapper.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/online_sparse_mapper.cpp
   )
   target_link_libraries(basalt_internal PRIVATE rosbag apriltag opengv)
 

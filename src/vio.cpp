@@ -79,6 +79,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <numeric>
 #include <thread>
 
+#include <basalt/vi_estimator/online_sparse_mapper.h>
+#include <basalt/vi_estimator/sqrt_keypoint_vio.h>
+
 #include <magic_enum.hpp>
 
 #include <sophus/se3.hpp>
@@ -232,6 +235,11 @@ struct basalt_vio_ui : vis::VIOUIBase {
   bool trajectory_groundtruth = false;
   bool print_queue = false;
   bool emit_report = false;  // --report: print clean one-page summary at end
+
+  // Online sparse mapper (W1 骨架, 详见 basalt-notes/ONLINE_SPARSE_MAPPER_DESIGN_ZH.md)
+  int online_mapping_override = -1;  // -1=use config, 0=force off, 1=force on
+  std::string map_output_path;
+  std::shared_ptr<basalt::OnlineSparseMapper> online_mapper;
   std::chrono::high_resolution_clock::time_point time_start;
   bool aborted = false;
   bool initially_aligned = false;
@@ -472,6 +480,10 @@ struct basalt_vio_ui : vis::VIOUIBase {
     app.add_option("--deterministic", deterministic, "Make the pipeline output reproducible (some performance impact)");
     app.add_option("--max-frames", max_frames, "Limit number of frames to process from dataset (0 means unlimited)");
     app.add_option("--report", emit_report, "Print a one-page reportable summary at the end (wall, latency, CPU, memory, ATE, warnings)");
+    app.add_option("--online-mapping", online_mapping_override,
+                   "Override config.mapper_online_enable_at_start (0/1, -1=use config)");
+    app.add_option("--map-output", map_output_path,
+                   "Path to save sparse map on finalize (empty = don't save)");
 
     try {
       app.parse(argc, argv);
@@ -557,6 +569,29 @@ struct basalt_vio_ui : vis::VIOUIBase {
       vio->opt_flow_lm_bundle_queue = &opt_flow->input_lm_bundle_queue;    //
     }
 
+    // Online sparse mapper (SLAM 模式) — W1 骨架
+    //   Config 决定是否 enable_at_start; CLI --online-mapping 可覆盖.
+    //   总是实例化 mapper (worker 线程常驻但 IDLE 时 CPU 0 占用),
+    //   避免运行时建 mapper 要对 VIO weak_ptr 做复杂的热插拔.
+    {
+      auto rc = basalt::OnlineSparseMapper::resolve_config(config);
+      if (online_mapping_override >= 0) {
+        rc.enable_at_start = (online_mapping_override != 0);
+      }
+      online_mapper = std::make_shared<basalt::OnlineSparseMapper>(calib, config, rc);
+
+      // 把 mapper 的弱引用挂到 VIO; VIO 析构不影响 mapper.
+      if (auto vio_est = std::dynamic_pointer_cast<basalt::SqrtKeypointVioEstimator<double>>(vio)) {
+        vio_est->set_online_mapper(online_mapper);
+      } else if (auto vio_est = std::dynamic_pointer_cast<basalt::SqrtKeypointVioEstimator<float>>(vio)) {
+        vio_est->set_online_mapper(online_mapper);
+      }
+      // VO 版本暂不挂 (本期不支持视觉-only SLAM)
+
+      // GUI 侧也挂弱引用, 面板按钮和可视化会用.
+      online_mapper_ref = online_mapper;
+    }
+
     basalt::MargDataSaver::Ptr marg_data_saver;
 
     if (!marg_data_path.empty()) {
@@ -613,6 +648,8 @@ struct basalt_vio_ui : vis::VIOUIBase {
           }
           log_vis_data(data);
           try_to_initially_align(data);
+          // W3: 刷新 mapper 可视化缓存 (函数内部按 10 帧节流)
+          mapper_poll_and_refresh_cache();
           // NOTE: keyframe_idx is only filled when the UI is enabled
           if (data->keyframed_idx.count(data->t_ns) > 0) keyframes_ts.push_back(data->t_ns);
         }
@@ -1055,6 +1092,19 @@ struct basalt_vio_ui : vis::VIOUIBase {
 
     if (save_times) timing_csv.close();
 
+    // Online sparse mapper 收尾: 若还在 RUNNING/PAUSED 则 finalize (大 BA + 固化).
+    //   已 FINALIZED 则 no-op. 已配 --map-output 路径则落盘.
+    if (online_mapper) {
+      online_mapper->finalize();
+      if (!map_output_path.empty()) {
+        if (online_mapper->save_json(map_output_path)) {
+          std::cout << "Sparse map saved to " << map_output_path << "\n";
+        } else {
+          std::cerr << "Failed to save sparse map to " << map_output_path << "\n";
+        }
+      }
+    }
+
     // Report average track length
     if (show_gui) {
       size_t total = 0;
@@ -1252,6 +1302,9 @@ struct basalt_vio_ui : vis::VIOUIBase {
 
     glColor3ubv(pose_color);
     if (!filter_highlights) pangolin::glDrawPoints(curr_vis_data->points);
+
+    // W3: Online sparse mapper overlay (累积地图, 深灰点 + 淡蓝 KF)
+    draw_mapper_overlay();
 
     Eigen::aligned_vector<Eigen::Vector3d> highlighted_points;
     if (show_highlights || filter_highlights) {

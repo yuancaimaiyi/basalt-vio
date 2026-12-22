@@ -62,6 +62,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // =====================================================================================
 
 #include <basalt/vi_estimator/marg_helper.h>
+#include <basalt/vi_estimator/online_sparse_mapper.h>
 #include <basalt/vi_estimator/sqrt_keypoint_vio.h>
 
 #include <basalt/optical_flow/optical_flow.h>
@@ -1286,34 +1287,51 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
     //    accum.getH(),
     //                       accum.getB(), marg_prior_error);
 
-    // Save marginalization prior
-    if (out_marg_queue && !kfs_to_marg.empty()) {
-      // int64_t kf_id = *kfs_to_marg.begin();
+    // Save marginalization prior.
+    //   原逻辑: 仅当 out_marg_queue 非空时构造 MargData 并落盘.
+    //   新增: 若 online_mapper 活着, 也要构造 MargData 推给 mapper. 所以条件改成
+    //        "需要构造 marg data 的任一下游存在 && kfs_to_marg 非空".
+    bool want_marg_data = false;
+    bool online_mapper_running = false;
+    if (auto om = online_mapper_.lock()) {
+      online_mapper_running = om->is_running();
+    }
+    if (out_marg_queue && !kfs_to_marg.empty()) want_marg_data = true;
+    if (online_mapper_running && !kfs_to_marg.empty()) want_marg_data = true;
 
-      {
-        MargData::Ptr m(new MargData);
-        m->aom = aom;
+    if (want_marg_data) {
+      MargData::Ptr m(new MargData);
+      m->aom = aom;
 
-        if (is_lin_sqrt && marg_data.is_sqrt) {
-          m->abs_H = (Q2Jp_or_H.transpose() * Q2Jp_or_H).template cast<double>();
-          m->abs_b = (Q2Jp_or_H.transpose() * Q2r_or_b).template cast<double>();
-        } else {
-          m->abs_H = Q2Jp_or_H.template cast<double>();
+      if (is_lin_sqrt && marg_data.is_sqrt) {
+        m->abs_H = (Q2Jp_or_H.transpose() * Q2Jp_or_H).template cast<double>();
+        m->abs_b = (Q2Jp_or_H.transpose() * Q2r_or_b).template cast<double>();
+      } else {
+        m->abs_H = Q2Jp_or_H.template cast<double>();
+        m->abs_b = Q2r_or_b.template cast<double>();
+      }
 
-          m->abs_b = Q2r_or_b.template cast<double>();
+      assign_cast_map_values(m->frame_poses, frame_poses);
+      assign_cast_map_values(m->frame_states, frame_states);
+      m->kfs_all = kf_ids_all;
+      m->kfs_to_marg = kfs_to_marg;
+      m->use_imu = true;
+
+      for (int64_t t : m->kfs_all) {
+        m->opt_flow_res.emplace_back(prev_opt_flow_res.at(t));
+      }
+
+      // 下游 1: 磁盘 saver (若配置)
+      if (out_marg_queue) out_marg_queue->push(m);
+
+      // 下游 2: Online sparse mapper (SLAM 模式). 深拷贝避免和 saver 的 NfrMapper
+      //   处理路径冲突 (NfrMapper::addMargData 会 move/mutate 输入).
+      //   OpticalFlowResult::Ptr 内部共享是安全的 (那些是只读 obs).
+      if (online_mapper_running) {
+        if (auto om = online_mapper_.lock()) {
+          MargData::Ptr d_copy = std::make_shared<MargData>(*m);
+          om->push_marg_data(std::move(d_copy));
         }
-
-        assign_cast_map_values(m->frame_poses, frame_poses);
-        assign_cast_map_values(m->frame_states, frame_states);
-        m->kfs_all = kf_ids_all;
-        m->kfs_to_marg = kfs_to_marg;
-        m->use_imu = true;
-
-        for (int64_t t : m->kfs_all) {
-          m->opt_flow_res.emplace_back(prev_opt_flow_res.at(t));
-        }
-
-        out_marg_queue->push(m);
       }
     }
 

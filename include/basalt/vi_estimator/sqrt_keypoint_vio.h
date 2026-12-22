@@ -201,6 +201,11 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   // Expose summed per-frame stats (e.g. "measure", "optimize") for report formatting.
   const ExecutionStats* get_summed_stats() const override { return &stats_sums_; }
 
+  // Online sparse mapper hook (弱引用; mapper 析构后自动失效).
+  // 由 vio.cpp 在建好 mapper 后调用 set_online_mapper 挂接.
+  void set_online_mapper(std::weak_ptr<class OnlineSparseMapper> m) { online_mapper_ = m; }
+  std::weak_ptr<class OnlineSparseMapper> get_online_mapper() const { return online_mapper_; }
+
   void logMargNullspace();
   Eigen::VectorXd checkMargNullspace() const;
   Eigen::VectorXd checkMargEigenvalues() const;
@@ -357,6 +362,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   Scalar lambda, min_lambda, max_lambda, lambda_vee;
 
   std::shared_ptr<std::thread> processing_thread;
+
+  // Online mapping hook (弱引用避免循环).
+  std::weak_ptr<class OnlineSparseMapper> online_mapper_;
 
   // timing and stats
   ExecutionStats stats_all_;

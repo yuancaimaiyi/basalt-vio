@@ -112,6 +112,18 @@ struct VioConfig {
   //   0 禁用.  对快速旋转/低纹理场景降 outlier 率 30-50%
   double optical_flow_gyro_reject_px;
 
+  // Online Sparse Mapper (VI-SLAM 模式, 2026-12-21)
+  //   enable_at_start      : 启动就开 mapper (false=默认, 产品里走 API/UI 动态开)
+  //   optim_every_n_kf     : 每 N 个 KF 跑一次增量 BA (小=稳但费 CPU, 大=省 CPU 中间地图漂)
+  //   max_kfs              : KF 上限 OOM 保护 (<= 10 分钟 scan 建议 5000)
+  //   queue_capacity       : VIO→Mapper 队列容量, 满时 push 阻塞 VIO (预期罕见)
+  //   rollback_on_divergence: BA 发散时回滚到上次 snapshot (推荐 true)
+  bool mapper_online_enable_at_start;
+  int mapper_online_optim_every_n_kf;
+  int mapper_online_max_kfs;
+  int mapper_online_queue_capacity;
+  bool mapper_online_rollback_on_divergence;
+
 
   // VINS-Mono 式动态初始化 (P2 patch)
   //   enable=false 时整个 patch 不运行, 完全 fallback 到原静态 init

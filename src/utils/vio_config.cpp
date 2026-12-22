@@ -115,6 +115,13 @@ VioConfig::VioConfig() {
   //   想关掉: 设为 0;  剧烈运动场景可调高 15-20
   optical_flow_gyro_reject_px = 10.0;
 
+  // Online Sparse Mapper 默认: 关闭启动自动开, 产品侧按需触发
+  mapper_online_enable_at_start = false;
+  mapper_online_optim_every_n_kf = 20;
+  mapper_online_max_kfs = 5000;
+  mapper_online_queue_capacity = 64;
+  mapper_online_rollback_on_divergence = true;
+
   // VINS-Mono 式动态初始化默认参数 (两场景验证通过):
   //   MH_05 静态悬停 → fallback 到静态 init  (正确)
   //   MOO09 updown 晃动 → frame 32 aligned,|g|=9.81  (正确)
@@ -296,6 +303,13 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
 
   // Gyro-驱动 outlier 剔除 (可选, soft-load)
   try { ar(CEREAL_NVP(config.optical_flow_gyro_reject_px)); } catch (...) {}
+
+  // Online Sparse Mapper (可选, soft-load)
+  try { ar(CEREAL_NVP(config.mapper_online_enable_at_start)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_optim_every_n_kf)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_max_kfs)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_queue_capacity)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_rollback_on_divergence)); } catch (...) {}
 
 
   // VINS-Mono 式动态初始化 (可选, 缺省时用默认值)

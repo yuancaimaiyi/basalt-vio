@@ -163,6 +163,10 @@ void glDrawCirclePerimeters(const std::vector<Eigen::Matrix<P, N, 1>, Allocator>
   }
 }
 
+namespace basalt {
+class OnlineSparseMapper;  // fwd decl, 定义在 basalt::OnlineSparseMapper
+}
+
 namespace basalt::vis {
 
 using Eigen::MatrixXf;
@@ -269,6 +273,17 @@ struct VIOUIBase {
   std::deque<int64_t> vis_map_ts_order;  // sidecar FIFO for O(1) oldest eviction
   unordered_map<int64_t, VioVisualizationData::Ptr> vis_map;
 
+  // Online sparse mapper 可视化 (W3): 持弱引用, 不管理生命周期
+  // 每 N 帧 poll get_map() 刷新到本地缓存 (避免每帧锁)
+  std::weak_ptr<::basalt::OnlineSparseMapper> online_mapper_ref;
+  struct MapperVizCache {
+    std::vector<Eigen::Vector3d> landmarks_world;
+    std::vector<std::pair<int64_t, Sophus::SE3d>> keyframes;
+    int state = 0;  // IDLE=0, RUNNING=1, PAUSED=2, FINALIZED=3
+    size_t num_consumed = 0;
+  } mapper_viz_cache;
+  int mapper_viz_poll_counter = 0;
+
   Var<int> show_frame{"ui.show_frame", 0, META_FLAG_READONLY};
 
   Var<bool> features_menu{"ui.Features Menu", false, true};
@@ -302,6 +317,19 @@ struct VIOUIBase {
   Var<string> keyframe_menu_title{"keyframe_menu.MENU", "Keyframe Menu", META_FLAG_READONLY};
   Button take_ltkf_btn{"keyframe_menu.Take Keyframe", [this]() { take_ltkf(); }};
   Var<bool> show_keyframe{"keyframe_menu.show_keyframe", false, true};
+
+  // W3: Online sparse mapper 可视化面板
+  Var<bool> mapper_menu{"ui.Mapper Menu", true, true};
+  Var<string> mapper_menu_title{"mapper_menu.MENU", "Online Sparse Mapper", META_FLAG_READONLY};
+  Var<string> mapper_state_lbl{"mapper_menu.state", "IDLE", META_FLAG_READONLY};
+  Var<int> mapper_kfs_lbl{"mapper_menu.KFs", 0, META_FLAG_READONLY};
+  Var<int> mapper_lms_lbl{"mapper_menu.Landmarks", 0, META_FLAG_READONLY};
+  Var<int> mapper_consumed_lbl{"mapper_menu.Frames consumed", 0, META_FLAG_READONLY};
+  Var<bool> show_mapper_landmarks{"mapper_menu.show_landmarks", true, true};
+  Var<bool> show_mapper_kfs{"mapper_menu.show_KFs", true, true};
+  Button mapper_enable_btn{"mapper_menu.Start Scan", [this]() { mapper_enable(); }};
+  Button mapper_disable_btn{"mapper_menu.Pause Scan", [this]() { mapper_disable(); }};
+  Button mapper_finalize_btn{"mapper_menu.Finish Scan", [this]() { mapper_finalize(); }};
 
   Var<bool> image_menu{"ui.Image Menu", false, true};
   Var<string> image_menu_title{"image_menu.MENU", "Image Menu", META_FLAG_READONLY};
@@ -347,6 +375,13 @@ struct VIOUIBase {
   bool toggle_blocks();
   bool take_ltkf();
   bool reset_state();
+
+  // W3: Online sparse mapper 控制 (由 UI 按钮调用) + 轮询
+  void mapper_enable();
+  void mapper_disable();
+  void mapper_finalize();
+  void mapper_poll_and_refresh_cache();  // 每 N 帧调一次, 刷新 mapper_viz_cache
+  void draw_mapper_overlay();  // 在 draw_scene 里额外画 mapper landmarks/KFs
   void do_show_flow(size_t cam_id);
   void do_show_highlights(size_t cam_id);
   void do_show_tracking_guess(size_t cam_id, size_t frame_id, const VioVisualizationData::Ptr& prev_vis_data);
