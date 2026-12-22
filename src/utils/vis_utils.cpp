@@ -180,6 +180,17 @@ void VIOUIBase::mapper_finalize() {
   if (auto m = online_mapper_ref.lock()) m->finalize();
 }
 
+// 带千分位分隔的数字格式化, 避免 Pangolin 对大 int 走科学计数.
+static std::string format_count(size_t n) {
+  std::string s = std::to_string(n);
+  int insert = static_cast<int>(s.size()) - 3;
+  while (insert > 0) {
+    s.insert(insert, ",");
+    insert -= 3;
+  }
+  return s;
+}
+
 void VIOUIBase::mapper_poll_and_refresh_cache() {
   auto m = online_mapper_ref.lock();
   if (!m) return;
@@ -189,52 +200,54 @@ void VIOUIBase::mapper_poll_and_refresh_cache() {
   mapper_viz_poll_counter = 0;
 
   SparseMap snap = m->get_map();
-  mapper_viz_cache.landmarks_world.clear();
-  mapper_viz_cache.landmarks_world.reserve(snap.landmarks.size());
-  for (const auto& lm : snap.landmarks) {
-    mapper_viz_cache.landmarks_world.push_back(lm.position_world);
-  }
-  mapper_viz_cache.keyframes.clear();
-  mapper_viz_cache.keyframes.reserve(snap.keyframes.size());
-  for (const auto& kf : snap.keyframes) {
-    mapper_viz_cache.keyframes.emplace_back(kf.t_ns, kf.T_w_i);
-  }
-  mapper_viz_cache.state = static_cast<int>(m->state());
-  mapper_viz_cache.num_consumed = snap.num_marg_frames_consumed;
 
-  // 刷 UI 标签
+  // 加锁更新缓存, 避免 draw 线程并发读 vector 导致 SEGV
+  {
+    std::lock_guard<std::mutex> lk(mapper_viz_cache_mutex);
+    mapper_viz_cache.landmarks_world.clear();
+    mapper_viz_cache.landmarks_world.reserve(snap.landmarks.size());
+    for (const auto& lm : snap.landmarks) {
+      mapper_viz_cache.landmarks_world.push_back(lm.position_world);
+    }
+    mapper_viz_cache.keyframes.clear();
+    mapper_viz_cache.keyframes.reserve(snap.keyframes.size());
+    for (const auto& kf : snap.keyframes) {
+      mapper_viz_cache.keyframes.emplace_back(kf.t_ns, kf.T_w_i);
+    }
+    mapper_viz_cache.state = static_cast<int>(m->state());
+    mapper_viz_cache.num_consumed = snap.num_marg_frames_consumed;
+  }
+
+  // 刷 UI 标签 (在锁外, Pangolin Var 自己线程安全)
   const char* state_names[] = {"IDLE", "RUNNING", "PAUSED", "FINALIZED"};
   int s = std::clamp(mapper_viz_cache.state, 0, 3);
   mapper_state_lbl = state_names[s];
-  mapper_kfs_lbl = static_cast<int>(mapper_viz_cache.keyframes.size());
-  mapper_lms_lbl = static_cast<int>(mapper_viz_cache.landmarks_world.size());
-  mapper_consumed_lbl = static_cast<int>(mapper_viz_cache.num_consumed);
-
-  // 诊断日志 (前几次 + 每 50 次打一次)
-  static int refresh_count = 0;
-  if (refresh_count < 3 || refresh_count % 50 == 0) {
-    std::cerr << "[VIOUIBase] mapper viz cache refreshed: state=" << state_names[s]
-              << " KFs=" << mapper_viz_cache.keyframes.size()
-              << " landmarks=" << mapper_viz_cache.landmarks_world.size() << std::endl;
-  }
-  refresh_count++;
+  mapper_kfs_lbl = format_count(mapper_viz_cache.keyframes.size());
+  mapper_lms_lbl = format_count(mapper_viz_cache.landmarks_world.size());
+  mapper_consumed_lbl = format_count(mapper_viz_cache.num_consumed);
 }
 
 void VIOUIBase::draw_mapper_overlay() {
   // Landmarks: 深灰色小点, 和 VIO 滑窗内粉色点 (cur_vis_data->points) 区分.
-  // 注意: scan 阶段 (RUNNING/PAUSED) 此集合一直是空 — NfrMapper 的 detect/
-  //       match/build_tracks 批处理只在 finalize() 时跑, 这是 architectural.
-  if (show_mapper_landmarks && !mapper_viz_cache.landmarks_world.empty()) {
-    glPointSize(3);
-    glColor3ub(80, 80, 80);  // 深灰
-    pangolin::glDrawPoints(mapper_viz_cache.landmarks_world);
+  // 加锁拷一份 snapshot 再画, 避免长时间 hold 锁阻塞 vis_thread.
+  std::vector<Eigen::Vector3d> landmarks_copy;
+  std::vector<std::pair<int64_t, Sophus::SE3d>> kfs_copy;
+  {
+    std::lock_guard<std::mutex> lk(mapper_viz_cache_mutex);
+    if (show_mapper_landmarks) landmarks_copy = mapper_viz_cache.landmarks_world;
+    if (show_mapper_kfs) kfs_copy = mapper_viz_cache.keyframes;
   }
 
-  // Keyframe poses: 淡蓝小坐标轴. 尺寸要和 VIO 滑窗 KF axis (0.05m) 可区分.
-  // 太小看不到, 太大和 VIO KF 混淆. 0.08m 比 VIO 0.05m 大 60%, 一眼辨识.
-  if (show_mapper_kfs && !mapper_viz_cache.keyframes.empty()) {
+  if (!landmarks_copy.empty()) {
+    glPointSize(3);
+    glColor3ub(80, 80, 80);  // 深灰
+    pangolin::glDrawPoints(landmarks_copy);
+  }
+
+  // Keyframe poses: 淡蓝小坐标轴. 0.08m 和 VIO 滑窗 0.05m 可区分.
+  if (!kfs_copy.empty()) {
     glLineWidth(2);
-    for (const auto& [t_ns, T_w_i] : mapper_viz_cache.keyframes) {
+    for (const auto& [t_ns, T_w_i] : kfs_copy) {
       pangolin::glDrawAxis(T_w_i.matrix(), 0.08);
     }
     glLineWidth(1);

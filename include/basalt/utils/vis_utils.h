@@ -282,6 +282,10 @@ struct VIOUIBase {
     int state = 0;  // IDLE=0, RUNNING=1, PAUSED=2, FINALIZED=3
     size_t num_consumed = 0;
   } mapper_viz_cache;
+  // 必须: UI 线程 (OpenGL draw) 和 vis_thread (refresh) 并发访问 cache,
+  //   不加锁会在 clear/emplace_back 导致 vector reallocation 时 SEGV.
+  //   这是 "点击 pause 后 start 崩溃" 的直接原因.
+  mutable std::mutex mapper_viz_cache_mutex;
   int mapper_viz_poll_counter = 0;
 
   Var<int> show_frame{"ui.show_frame", 0, META_FLAG_READONLY};
@@ -322,9 +326,10 @@ struct VIOUIBase {
   Var<bool> mapper_menu{"ui.Mapper Menu", true, true};
   Var<string> mapper_menu_title{"mapper_menu.MENU", "Online Sparse Mapper", META_FLAG_READONLY};
   Var<string> mapper_state_lbl{"mapper_menu.state", "IDLE", META_FLAG_READONLY};
-  Var<int> mapper_kfs_lbl{"mapper_menu.KFs", 0, META_FLAG_READONLY};
-  Var<int> mapper_lms_lbl{"mapper_menu.Landmarks", 0, META_FLAG_READONLY};
-  Var<int> mapper_consumed_lbl{"mapper_menu.Frames consumed", 0, META_FLAG_READONLY};
+  // Pangolin 对 Var<int> 大数会切科学计数, 用 string 显式控制格式 (77,209 带千分位)
+  Var<string> mapper_kfs_lbl{"mapper_menu.KFs", "0", META_FLAG_READONLY};
+  Var<string> mapper_lms_lbl{"mapper_menu.Landmarks", "0", META_FLAG_READONLY};
+  Var<string> mapper_consumed_lbl{"mapper_menu.Frames consumed", "0", META_FLAG_READONLY};
   Var<bool> show_mapper_landmarks{"mapper_menu.show_landmarks", true, true};
   Var<bool> show_mapper_kfs{"mapper_menu.show_KFs", true, true};
   Button mapper_enable_btn{"mapper_menu.Start Scan", [this]() { mapper_enable(); }};
