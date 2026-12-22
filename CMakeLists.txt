@@ -529,6 +529,20 @@ target_compile_definitions(basalt PRIVATE VIT_INTERFACE_IMPLEMENTATION)
 
 target_link_libraries(basalt basalt_internal)
 
+# Unity bridge shared library (C ABI).
+# 同时支持 desktop 与 Android (shared-only) 配置; Mapper APIs 在 Android 下返回 -2.
+add_library(basalt_bridge SHARED
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/bridge/basalt_bridge.cpp
+)
+target_include_directories(basalt_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(basalt_bridge PRIVATE basalt_internal)
+set_target_properties(basalt_bridge PROPERTIES
+  OUTPUT_NAME "basalt_bridge"
+  C_VISIBILITY_PRESET hidden
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+)
+
 if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
 
   add_executable(basalt_calibrate src/calibrate.cpp src/calibration/cam_calib.cpp)
