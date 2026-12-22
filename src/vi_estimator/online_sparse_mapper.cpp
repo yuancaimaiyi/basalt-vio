@@ -17,6 +17,20 @@
 
 #include <basalt/vi_estimator/nfr_mapper.h>
 
+namespace {
+// RAII: 临时把 std::cout 重定向到黑洞, 静音 NfrMapper 内部 LM 日志.
+// 退出作用域自动恢复. 仅屏蔽 stdout; 咱自家 "[OnlineSparseMapper]" 日志走 cerr, 不受影响.
+class CoutSilencer {
+ public:
+  CoutSilencer() : old_buf_(std::cout.rdbuf()) { std::cout.rdbuf(sink_.rdbuf()); }
+  ~CoutSilencer() { std::cout.rdbuf(old_buf_); }
+
+ private:
+  std::ostringstream sink_;
+  std::streambuf* old_buf_;
+};
+}  // namespace
+
 namespace basalt {
 
 // D3 回滚 snapshot: BA 发散时恢复用.
@@ -290,9 +304,20 @@ void OnlineSparseMapper::do_incremental_optim() {
 
   if (cfg_.rollback_on_divergence) backup_mapper_state();
 
+  // 残差阈值: 优化后若比优化前的 1.5 倍还大, 判为发散. 另外优化前若已爆表
+  // (>1e7), 直接跳过 optim (保当前 pose, 等更多数据来再试).
+  constexpr double kResidualExplosion = 1.0e7;
+  constexpr double kResidualGrowthFactor = 1.5;
+  double err_before = compute_total_residual();
+  if (err_before > kResidualExplosion) {
+    std::cerr << "[OnlineSparseMapper] residual pre-optim = " << err_before
+              << " > " << kResidualExplosion << ", skipping (保 pose 不动)" << std::endl;
+    return;
+  }
+
   try {
+    CoutSilencer silence;  // 屏蔽 NfrMapper 内部 LM 刷屏
     if (cfg_.live_landmarks) {
-      // 完整 pipeline (费 CPU 但 landmarks 实时增长)
       std::cerr << "[OnlineSparseMapper] live pipeline @ " << n_kfs << " KFs..." << std::endl;
       mapper_->feature_corners.clear();
       mapper_->feature_matches.clear();
@@ -304,7 +329,6 @@ void OnlineSparseMapper::do_incremental_optim() {
       mapper_->setup_opt();
       mapper_->optimize(10);
     } else {
-      // 轻量 pose graph 优化, 不动 lmdb
       mapper_->optimize(10);
     }
   } catch (const std::exception& e) {
@@ -313,10 +337,19 @@ void OnlineSparseMapper::do_incremental_optim() {
     return;
   }
 
-  if (cfg_.rollback_on_divergence && !is_optim_result_sane()) {
-    std::cerr << "[OnlineSparseMapper] BA diverged, rolling back snapshot" << std::endl;
-    restore_mapper_state();
-    return;
+  if (cfg_.rollback_on_divergence) {
+    double err_after = compute_total_residual();
+    if (!is_optim_result_sane()) {
+      std::cerr << "[OnlineSparseMapper] BA diverged (pose insane), rolling back" << std::endl;
+      restore_mapper_state();
+      return;
+    }
+    if (err_after > err_before * kResidualGrowthFactor && err_after > 1e4) {
+      std::cerr << "[OnlineSparseMapper] BA ineffective (err " << err_before << " → " << err_after
+                << "), rolling back" << std::endl;
+      restore_mapper_state();
+      return;
+    }
   }
 
   std::cerr << "[OnlineSparseMapper] incremental optim done, " << n_kfs << " KFs" << std::endl;
@@ -327,9 +360,11 @@ void OnlineSparseMapper::do_final_optim() {
   if (n_kfs < 2) return;
 
   if (cfg_.rollback_on_divergence) backup_mapper_state();
+  double err_before = compute_total_residual();
 
   try {
     // Final 永远跑完整 pipeline, 保证最终地图有 landmarks.
+    CoutSilencer silence;
     std::cerr << "[OnlineSparseMapper] final: detect_keypoints..." << std::endl;
     mapper_->feature_corners.clear();
     mapper_->feature_matches.clear();
@@ -352,26 +387,48 @@ void OnlineSparseMapper::do_final_optim() {
     return;
   }
 
-  if (cfg_.rollback_on_divergence && !is_optim_result_sane()) {
-    std::cerr << "[OnlineSparseMapper] final BA diverged, rolling back" << std::endl;
-    restore_mapper_state();
-    return;
+  if (cfg_.rollback_on_divergence) {
+    double err_after = compute_total_residual();
+    if (!is_optim_result_sane()) {
+      std::cerr << "[OnlineSparseMapper] final BA diverged (pose insane), rolling back" << std::endl;
+      restore_mapper_state();
+      return;
+    }
+    if (err_after > err_before * 1.5 && err_after > 1e4) {
+      std::cerr << "[OnlineSparseMapper] final BA ineffective (err " << err_before << " → "
+                << err_after << "), rolling back (landmarks 仍会保留)" << std::endl;
+      restore_mapper_state();
+      return;
+    }
   }
 
   std::cerr << "[OnlineSparseMapper] final optim done, " << n_kfs << " KFs" << std::endl;
 }
 
 bool OnlineSparseMapper::is_optim_result_sane() const {
-  // 检查所有 frame pose 的 translation: NaN/Inf/过大都算发散.
-  // 阈值: EuRoC 场景 ~10m, golf green 200-500m, 1e4m 作保守上限兜底.
-  constexpr double kMaxTrans = 1.0e4;  // 10 km, 几乎不会误触
+  // 几何合理性: 所有 frame pose translation NaN/Inf/过大都算发散.
+  constexpr double kMaxTrans = 1.0e4;  // 10 km 保守兜底
   for (const auto& kv : mapper_->getFramePoses()) {
     const Eigen::Vector3d& t = kv.second.getPose().translation();
-    if (!t.allFinite()) return false;             // NaN / Inf
-    if (t.norm() > kMaxTrans) return false;       // 飞出合理范围
+    if (!t.allFinite()) return false;
+    if (t.norm() > kMaxTrans) return false;
   }
   return true;
 }
+
+// 计算当前 NfrMapper 的总残差 (rel_pose + roll_pitch).
+// 用于判断 BA 是否"做无用功" (迭代前后残差没下降 → 回滚).
+double OnlineSparseMapper::compute_total_residual() const {
+  double rel_err = 0, rp_err = 0;
+  try {
+    mapper_->computeRelPose(rel_err);
+    mapper_->computeRollPitch(rp_err);
+  } catch (...) {
+    return std::numeric_limits<double>::infinity();
+  }
+  return rel_err + rp_err;
+}
+
 
 void OnlineSparseMapper::backup_mapper_state() {
   // 深拷贝当前 frame_poses 到 backup.

@@ -173,6 +173,7 @@ class OnlineSparseMapper {
   void do_incremental_optim();
   void do_final_optim();
   bool is_optim_result_sane() const;
+  double compute_total_residual() const;  // rel_pose + roll_pitch 残差之和
   void backup_mapper_state();
   void restore_mapper_state();
   void update_cached_snapshot();
