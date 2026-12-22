@@ -114,11 +114,15 @@ struct VioConfig {
 
   // Online Sparse Mapper (VI-SLAM 模式, 2026-12-21)
   //   enable_at_start      : 启动就开 mapper (false=默认, 产品里走 API/UI 动态开)
-  //   optim_every_n_kf     : 每 N 个 KF 跑一次增量 BA (小=稳但费 CPU, 大=省 CPU 中间地图漂)
+  //   live_landmarks       : true=每 N KF 跑完整 detect/match/tracks/optim, 点云实时增长 (UX 好, CPU 高)
+  //                          false=只跑 pose BA, landmarks 只在 finalize 产 (省 CPU, scan 中无点云)
+  //                          默认 true: 产品里 enable 就意味着要看点云反馈, 推杆阶段 mapper 关自动省电
+  //   optim_every_n_kf     : 每 N 个 KF 跑一次 BA (小=地图稳但费 CPU, 大=省 CPU 中间地图漂)
   //   max_kfs              : KF 上限 OOM 保护 (<= 10 分钟 scan 建议 5000)
   //   queue_capacity       : VIO→Mapper 队列容量, 满时 push 阻塞 VIO (预期罕见)
   //   rollback_on_divergence: BA 发散时回滚到上次 snapshot (推荐 true)
   bool mapper_online_enable_at_start;
+  bool mapper_online_live_landmarks;
   int mapper_online_optim_every_n_kf;
   int mapper_online_max_kfs;
   int mapper_online_queue_capacity;

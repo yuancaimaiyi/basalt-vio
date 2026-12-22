@@ -80,6 +80,7 @@ class OnlineSparseMapper {
   // 决策 D1: 可调参数从 VioConfig 的 mapper_online_* 字段抽取.
   struct ResolvedConfig {
     bool enable_at_start = false;
+    bool live_landmarks = true;   // scan 中跑完整 pipeline, 点云增量可见
     size_t optim_every_n_kf = 20;
     size_t max_kfs = 5000;
     size_t queue_capacity = 64;

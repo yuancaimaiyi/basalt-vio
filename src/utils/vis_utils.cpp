@@ -209,21 +209,35 @@ void VIOUIBase::mapper_poll_and_refresh_cache() {
   mapper_kfs_lbl = static_cast<int>(mapper_viz_cache.keyframes.size());
   mapper_lms_lbl = static_cast<int>(mapper_viz_cache.landmarks_world.size());
   mapper_consumed_lbl = static_cast<int>(mapper_viz_cache.num_consumed);
+
+  // 诊断日志 (前几次 + 每 50 次打一次)
+  static int refresh_count = 0;
+  if (refresh_count < 3 || refresh_count % 50 == 0) {
+    std::cerr << "[VIOUIBase] mapper viz cache refreshed: state=" << state_names[s]
+              << " KFs=" << mapper_viz_cache.keyframes.size()
+              << " landmarks=" << mapper_viz_cache.landmarks_world.size() << std::endl;
+  }
+  refresh_count++;
 }
 
 void VIOUIBase::draw_mapper_overlay() {
-  // Landmarks: 深灰色小点, 和 VIO 滑窗内粉色点 (cur_vis_data->points) 区分
+  // Landmarks: 深灰色小点, 和 VIO 滑窗内粉色点 (cur_vis_data->points) 区分.
+  // 注意: scan 阶段 (RUNNING/PAUSED) 此集合一直是空 — NfrMapper 的 detect/
+  //       match/build_tracks 批处理只在 finalize() 时跑, 这是 architectural.
   if (show_mapper_landmarks && !mapper_viz_cache.landmarks_world.empty()) {
-    glPointSize(2);
+    glPointSize(3);
     glColor3ub(80, 80, 80);  // 深灰
     pangolin::glDrawPoints(mapper_viz_cache.landmarks_world);
   }
 
-  // Keyframe poses: 淡蓝小坐标轴
+  // Keyframe poses: 淡蓝小坐标轴. 尺寸要和 VIO 滑窗 KF axis (0.05m) 可区分.
+  // 太小看不到, 太大和 VIO KF 混淆. 0.08m 比 VIO 0.05m 大 60%, 一眼辨识.
   if (show_mapper_kfs && !mapper_viz_cache.keyframes.empty()) {
+    glLineWidth(2);
     for (const auto& [t_ns, T_w_i] : mapper_viz_cache.keyframes) {
-      pangolin::glDrawAxis(T_w_i.matrix(), 0.03);  // 比 VIO 的 0.05 小一号
+      pangolin::glDrawAxis(T_w_i.matrix(), 0.08);
     }
+    glLineWidth(1);
   }
 }
 

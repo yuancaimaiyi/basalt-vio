@@ -46,6 +46,28 @@
         ],
         "config.optical_flow_gyro_reject_px": 10.0,
 
+        "__section_mapper_online": "===== Online Sparse Mapper (VI-SLAM 扫描模式) =====",
+        "__notes_mapper_online": [
+            "VI-SLAM mapping: 和 VIO 同时跑, 实时积攒稀疏地图 (扫 green 等场景)",
+            "注意: 和下面 offline basalt_mapper 的 mapper_* 不是同一组",
+            "--- 调参速查 ---",
+            "enable_at_start      : 启动就开 (false=默认, 产品里走 API/UI 动态开)",
+            "live_landmarks       : true=scan 中跑完整 detect/match/tracks (点云增量可见, +2W); false=只跑 pose BA (landmarks 只 finalize 产)",
+            "optim_every_n_kf     : 每 N KF 跑一次 BA. live 模式费 CPU, 可调大到 30-40",
+            "max_kfs              : KF 上限 OOM 保护, <=10 分钟 scan 建议 5000",
+            "queue_capacity       : VIO→Mapper 队列容量, 满时 push 阻塞 VIO",
+            "rollback_on_divergence: BA 发散时回滚到上次 snapshot (推荐 true)",
+            "--- 典型配置 ---",
+            "产品眼镜部署: enable_at_start=false (API enable), live_landmarks=true (用户看点云), rollback=true",
+            "benchmark/dev: live_landmarks=false (省 CPU 跑久一点)"
+        ],
+        "config.mapper_online_enable_at_start": false,
+        "config.mapper_online_live_landmarks": true,
+        "config.mapper_online_optim_every_n_kf": 20,
+        "config.mapper_online_max_kfs": 5000,
+        "config.mapper_online_queue_capacity": 64,
+        "config.mapper_online_rollback_on_divergence": true,
+
         "__comment_vio_core": "===== VIO 后端核心 (sqrt-BA + marg prior) =====",
         "config.vio_linearization_type": "ABS_QR",
         "config.vio_sqrt_marg": true,

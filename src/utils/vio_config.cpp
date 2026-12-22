@@ -115,8 +115,12 @@ VioConfig::VioConfig() {
   //   想关掉: 设为 0;  剧烈运动场景可调高 15-20
   optical_flow_gyro_reject_px = 10.0;
 
-  // Online Sparse Mapper 默认: 关闭启动自动开, 产品侧按需触发
+  // Online Sparse Mapper 默认:
+  //   - enable 启动不自动开, 产品侧 UI/API 按需触发
+  //   - live_landmarks 一旦 enable 就跑完整 pipeline, 用户看得到点云增长
+  //   - rollback 开: BA 发散时回滚, 保 UX 不被毁图
   mapper_online_enable_at_start = false;
+  mapper_online_live_landmarks = true;
   mapper_online_optim_every_n_kf = 20;
   mapper_online_max_kfs = 5000;
   mapper_online_queue_capacity = 64;
@@ -306,6 +310,7 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
 
   // Online Sparse Mapper (可选, soft-load)
   try { ar(CEREAL_NVP(config.mapper_online_enable_at_start)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.mapper_online_live_landmarks)); } catch (...) {}
   try { ar(CEREAL_NVP(config.mapper_online_optim_every_n_kf)); } catch (...) {}
   try { ar(CEREAL_NVP(config.mapper_online_max_kfs)); } catch (...) {}
   try { ar(CEREAL_NVP(config.mapper_online_queue_capacity)); } catch (...) {}

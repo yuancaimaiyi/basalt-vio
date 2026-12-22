@@ -19,10 +19,12 @@
 
 namespace basalt {
 
-// W3 占位结构, 本期暂未使用.
+// D3 回滚 snapshot: BA 发散时恢复用.
+// 只备份 frame_poses (pose graph 优化涉及的全部状态);
+// landmarks (lmdb) 由 detect/match/build 重建, 回滚后下次 pipeline 跑会重新填.
 struct OnlineSparseMapper::Backup {
   Eigen::aligned_map<int64_t, PoseStateWithLin<double>> frame_poses_snapshot;
-  // TODO(W3): landmark snapshot 如需要
+  bool valid = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -31,6 +33,7 @@ struct OnlineSparseMapper::Backup {
 OnlineSparseMapper::ResolvedConfig OnlineSparseMapper::resolve_config(const VioConfig& c) {
   ResolvedConfig r;
   r.enable_at_start = c.mapper_online_enable_at_start;
+  r.live_landmarks = c.mapper_online_live_landmarks;
   r.optim_every_n_kf = static_cast<size_t>(std::max(1, c.mapper_online_optim_every_n_kf));
   r.max_kfs = static_cast<size_t>(std::max(1, c.mapper_online_max_kfs));
   r.queue_capacity = static_cast<size_t>(std::max(1, c.mapper_online_queue_capacity));
@@ -263,32 +266,56 @@ void OnlineSparseMapper::worker_loop() {
 }
 
 // ---------------------------------------------------------------------------
-// Optim (W2)
+// Optim
 //
-// NfrMapper 的 pipeline 分两类操作:
+// NfrMapper pipeline 分两类操作:
 //   - 轻量 (per MargData): addMargData → processMargData → extractNonlinearFactors
-//       (本函数外, 由 worker_loop 主循环调用)
-//     只填 mapper_ 的 frame_poses + factors, 不碰 lmdb (landmarks).
+//     只填 mapper_ 的 frame_poses + factors, 不碰 lmdb.
 //   - 重量 (batch): detect_keypoints + match_stereo + match_all + build_tracks + setup_opt
 //     这些操作会清空并重建 feature_corners/feature_matches/feature_tracks/lmdb,
-//     一次就把目前累积的所有图像重新算一遍, 耗时随 KF 数 O(N log N).
+//     把目前累积的所有图像重新算一遍, 耗时 O(N).
 //
-// 策略:
-//   incremental_optim: 只跑 optimize(10) 走 pose graph + relpose + rollpitch factors.
-//     这样 frame_poses 不断 refine, 但 landmarks 一直是空 (lmdb 还没 build).
-//   final_optim: 跑完整 detect → match → tracks → setup → optimize, 产出 landmarks.
-//     只在用户按"完成扫描" 时触发一次, 可以承担 1-5s 代价.
+// 两种策略由 cfg_.live_landmarks 控制:
+//   live_landmarks=false: incremental 只跑 optimize(10) (省 CPU, scan 中无点云)
+//   live_landmarks=true : incremental 也跑完整 pipeline (UX 好, CPU 高)
+//   final_optim: 不管 live_landmarks 是啥, 都跑完整 pipeline (保证最终地图完整)
+//
+// D3 回滚: 每次优化前 backup frame_poses, 优化后检查 is_optim_result_sane();
+//          若不合理, 恢复到 backup (保 UX 不被毁图).
 // ---------------------------------------------------------------------------
 
 void OnlineSparseMapper::do_incremental_optim() {
   const size_t n_kfs = mapper_->getFramePoses().size();
   if (n_kfs < 2) return;
 
+  if (cfg_.rollback_on_divergence) backup_mapper_state();
+
   try {
-    // 轻量 pose graph 优化, 不动 lmdb.
-    mapper_->optimize(10);
+    if (cfg_.live_landmarks) {
+      // 完整 pipeline (费 CPU 但 landmarks 实时增长)
+      std::cerr << "[OnlineSparseMapper] live pipeline @ " << n_kfs << " KFs..." << std::endl;
+      mapper_->feature_corners.clear();
+      mapper_->feature_matches.clear();
+      mapper_->detect_keypoints();
+      mapper_->feature_matches.clear();
+      mapper_->match_stereo();
+      mapper_->match_all();
+      mapper_->build_tracks();
+      mapper_->setup_opt();
+      mapper_->optimize(10);
+    } else {
+      // 轻量 pose graph 优化, 不动 lmdb
+      mapper_->optimize(10);
+    }
   } catch (const std::exception& e) {
     std::cerr << "[OnlineSparseMapper] incremental optim threw: " << e.what() << std::endl;
+    if (cfg_.rollback_on_divergence) restore_mapper_state();
+    return;
+  }
+
+  if (cfg_.rollback_on_divergence && !is_optim_result_sane()) {
+    std::cerr << "[OnlineSparseMapper] BA diverged, rolling back snapshot" << std::endl;
+    restore_mapper_state();
     return;
   }
 
@@ -299,9 +326,10 @@ void OnlineSparseMapper::do_final_optim() {
   const size_t n_kfs = mapper_->getFramePoses().size();
   if (n_kfs < 2) return;
 
+  if (cfg_.rollback_on_divergence) backup_mapper_state();
+
   try {
-    // 完整 batch pipeline: 从 img_data 里的图像重新检测/匹配/track/优化.
-    // 一次性产出稠密 landmarks.
+    // Final 永远跑完整 pipeline, 保证最终地图有 landmarks.
     std::cerr << "[OnlineSparseMapper] final: detect_keypoints..." << std::endl;
     mapper_->feature_corners.clear();
     mapper_->feature_matches.clear();
@@ -320,6 +348,13 @@ void OnlineSparseMapper::do_final_optim() {
     mapper_->optimize();  // D2: 默认迭代数
   } catch (const std::exception& e) {
     std::cerr << "[OnlineSparseMapper] final optim threw: " << e.what() << std::endl;
+    if (cfg_.rollback_on_divergence) restore_mapper_state();
+    return;
+  }
+
+  if (cfg_.rollback_on_divergence && !is_optim_result_sane()) {
+    std::cerr << "[OnlineSparseMapper] final BA diverged, rolling back" << std::endl;
+    restore_mapper_state();
     return;
   }
 
@@ -327,16 +362,31 @@ void OnlineSparseMapper::do_final_optim() {
 }
 
 bool OnlineSparseMapper::is_optim_result_sane() const {
-  // W3 TODO: NaN/Inf 检查 + translation 阈值 + reproj residual 对比.
+  // 检查所有 frame pose 的 translation: NaN/Inf/过大都算发散.
+  // 阈值: EuRoC 场景 ~10m, golf green 200-500m, 1e4m 作保守上限兜底.
+  constexpr double kMaxTrans = 1.0e4;  // 10 km, 几乎不会误触
+  for (const auto& kv : mapper_->getFramePoses()) {
+    const Eigen::Vector3d& t = kv.second.getPose().translation();
+    if (!t.allFinite()) return false;             // NaN / Inf
+    if (t.norm() > kMaxTrans) return false;       // 飞出合理范围
+  }
   return true;
 }
 
 void OnlineSparseMapper::backup_mapper_state() {
-  // W3 TODO: 复制 mapper_->getFramePoses() 到 backup_->frame_poses_snapshot
+  // 深拷贝当前 frame_poses 到 backup.
+  // 内存量级: 每 pose ~250B, 500 KF = 125 KB, 可忽略.
+  backup_->frame_poses_snapshot = mapper_->getFramePoses();  // aligned_map 支持 copy
+  backup_->valid = true;
 }
 
 void OnlineSparseMapper::restore_mapper_state() {
-  // W3 TODO: 把 backup_->frame_poses_snapshot 写回 mapper_->getFramePoses()
+  if (!backup_->valid) {
+    std::cerr << "[OnlineSparseMapper] restore skipped: no valid backup" << std::endl;
+    return;
+  }
+  mapper_->getFramePoses() = backup_->frame_poses_snapshot;
+  // lmdb 不还原: 若上次 pipeline 跑成功过, 它还在; 否则也没事, 下次重跑.
 }
 
 // ---------------------------------------------------------------------------
