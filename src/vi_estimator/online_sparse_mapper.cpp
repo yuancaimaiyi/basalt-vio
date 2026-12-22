@@ -345,6 +345,9 @@ void OnlineSparseMapper::do_incremental_optim() {
     CoutSilencer silence;  // 屏蔽 NfrMapper 内部 LM 刷屏
     if (cfg_.live_landmarks) {
       std::cerr << "[OnlineSparseMapper] live pipeline @ " << n_kfs << " KFs..." << std::endl;
+      // 关键: 清 lmdb, 否则每次 setup_opt 都 addLandmark, 累积 N 次重复点.
+      // (这是点云"杂乱满屏"的根因; 修复前 267 KF 累积 500k+ landmark 多是副本.)
+      mapper_->lmdb.clear();
       mapper_->feature_corners.clear();
       mapper_->feature_matches.clear();
       mapper_->detect_keypoints();
@@ -392,6 +395,8 @@ void OnlineSparseMapper::do_final_optim() {
     // Final 永远跑完整 pipeline, 保证最终地图有 landmarks.
     CoutSilencer silence;
     std::cerr << "[OnlineSparseMapper] final: detect_keypoints..." << std::endl;
+    // 清 lmdb (见 do_incremental_optim 的注释)
+    mapper_->lmdb.clear();
     mapper_->feature_corners.clear();
     mapper_->feature_matches.clear();
     mapper_->detect_keypoints();
