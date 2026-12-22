@@ -53,9 +53,10 @@ set(BUILD_PANGOLIN_FFMPEG OFF CACHE BOOL "Build support for ffmpeg video input")
 set(EIGEN_INCLUDE_DIR "${EIGEN3_INCLUDE_DIR}")
 set(EIGEN_INCLUDE_DIRS "${EIGEN3_INCLUDE_DIR}")
 
-# opengv + Pangolin are only needed for host tools (calibration, UI, mapper). Skip on Android / library-only builds.
-if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
-  # Hack to disable march=native in opengv
+# opengv: needed by NfrMapper / OnlineSparseMapper (controlled by BASALT_WITH_MAPPER).
+# Pangolin: host tools only (calibration, UI). Still gated by SHARED_LIBRARY_ONLY.
+if(BASALT_WITH_MAPPER)
+  # Hack to disable march=native in opengv (Android arm64 doesn't support it)
   macro(add_definitions)
     if(NOT ${ARGV0} STREQUAL "-march=native")
       _add_definitions(${ARGN})
@@ -69,7 +70,9 @@ if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
   # fix opengv: compile options (CMAKE_CXX_FLAGS is overwritten by Opengv)
   target_compile_options(opengv PRIVATE ${BASALT_MARCH_FLAGS} "SHELL:${BASALT_PASSED_CXX_FLAGS}")
   ignore_external_warnings(opengv)
+endif()
 
+if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
   # Hack to disable CPack in Pangolin.
   macro(include)
     if(NOT ${ARGV0} STREQUAL "CPack")
@@ -78,7 +81,6 @@ if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
   endmacro()
 
   # Add pangolin and create an INTERFACE SYSTEM library out of it
-  # TODO: For cmake 3.25, use the SYSTEM parameter of add_subidrectory to avoid adding SYSTEM and silencing warnings explicitly
   add_subdirectory(Pangolin EXCLUDE_FROM_ALL)
 
   get_property(pangolin_targets DIRECTORY Pangolin PROPERTY BUILDSYSTEM_TARGETS)

@@ -62,7 +62,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // =====================================================================================
 
 #include <basalt/vi_estimator/marg_helper.h>
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
 #include <basalt/vi_estimator/online_sparse_mapper.h>
 #endif
 #include <basalt/vi_estimator/sqrt_keypoint_vio.h>
@@ -1295,7 +1295,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
     //        "需要构造 marg data 的任一下游存在 && kfs_to_marg 非空".
     bool want_marg_data = false;
     bool online_mapper_running = false;
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
     // Android build 跳过 OnlineSparseMapper (NfrMapper 依赖重, 和 Pangolin/apriltag 一样
     // 走 desktop-only). sqrt_keypoint_vio.cpp 本身在 Android build 里, 此处必须 guard.
     if (auto om = online_mapper_.lock()) {
@@ -1330,7 +1330,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
       // 下游 1: 磁盘 saver (若配置)
       if (out_marg_queue) out_marg_queue->push(m);
 
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
       // 下游 2: Online sparse mapper (SLAM 模式). 深拷贝避免和 saver 的 NfrMapper
       //   处理路径冲突 (NfrMapper::addMargData 会 move/mutate 输入).
       //   Android build 下 OnlineSparseMapper 整体不存在, 此块编译掉.

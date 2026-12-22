@@ -25,7 +25,7 @@
 #include <basalt/utils/vio_config.h>
 #include <basalt/vi_estimator/vio_estimator.h>
 
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
 #include <basalt/vi_estimator/online_sparse_mapper.h>
 #include <basalt/vi_estimator/sqrt_keypoint_vio.h>
 #endif
@@ -44,7 +44,7 @@ struct BridgeContext {
 
   tbb::concurrent_bounded_queue<basalt::PoseVelBiasState<double>::Ptr> state_queue;
 
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
   std::shared_ptr<basalt::OnlineSparseMapper> mapper;
 #endif
 
@@ -96,7 +96,7 @@ struct BridgeContext {
       vio->opt_flow_state_queue = &opt_flow->input_state_queue;
       vio->opt_flow_lm_bundle_queue = &opt_flow->input_lm_bundle_queue;
 
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
       // 6. 建 mapper (常驻 IDLE, Unity API 触发 enable)
       auto rc = basalt::OnlineSparseMapper::resolve_config(config);
       mapper = std::make_shared<basalt::OnlineSparseMapper>(calib, config, rc);
@@ -123,7 +123,7 @@ struct BridgeContext {
     if (opt_flow) opt_flow->input_img_queue.push(nullptr);
     state_queue.push(nullptr);
     if (state_consumer.joinable()) state_consumer.join();
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
     if (mapper) {
       try { mapper->finalize(); } catch (...) {}
     }
@@ -292,7 +292,7 @@ double basalt_last_frame_latency_ms(BasaltHandle h) {
 
 // ---- Mapper APIs: Android 返回 -2 ----
 
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
 
 int basalt_mapper_enable(BasaltHandle h) {
   if (!h || !ctx(h)->mapper) return -1;
@@ -364,7 +364,7 @@ const char* basalt_version_string(void) {
 }
 
 int basalt_has_mapper(void) {
-#ifndef BASALT_BUILD_SHARED_LIBRARY_ONLY
+#ifdef BASALT_WITH_MAPPER
   return 1;
 #else
   return 0;

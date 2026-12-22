@@ -251,6 +251,10 @@ set(BASALT_CXX_FLAGS "${BASALT_CXX_FLAGS} -DEIGEN_DONT_PARALLELIZE")
 option(BASALT_INSTANTIATIONS_DOUBLE "Instatiate templates for Scalar=double." ON)
 option(BASALT_INSTANTIATIONS_FLOAT "Instatiate templates for Scalar=float." ON)
 option(BASALT_BUILD_SHARED_LIBRARY_ONLY "Build only Basalt shared library" OFF)
+# BASALT_WITH_MAPPER: 独立于 SHARED_LIBRARY_ONLY, 控制是否编译 NfrMapper + OnlineSparseMapper
+# + findInliersRansac. 依赖 opengv (submodule, 跨平台). Android 构建默认 ON, 想要 VIO-only
+# 极简构建可手动 -DBASALT_WITH_MAPPER=OFF.
+option(BASALT_WITH_MAPPER "Build NfrMapper + OnlineSparseMapper (requires opengv)" ON)
 
 if(BASALT_BUILD_SHARED_LIBRARY_ONLY)
   if(NOT DEFINED BASALT_INSTANTIATIONS_DOUBLE)
@@ -489,6 +493,7 @@ target_compile_definitions(basalt_internal PUBLIC ${BASALT_COMPILE_DEFINITIONS})
 #target_compile_definitions(basalt_internal PUBLIC BASALT_DISABLE_ASSERTS)
 
 if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
+  # Desktop-only: 工具链, GUI, 数据集 IO, 标定.
   target_sources(
     basalt_internal
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/calibration/aprilgrid.h
@@ -504,18 +509,26 @@ if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
            ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/dataset_io_uzh.h
            ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/io/marg_data_io.h
            ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/utils/vis_utils.h
-           ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/vi_estimator/nfr_mapper.h
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/aprilgrid.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/calibraiton_helper.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/calibration/vignette.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/io/dataset_io.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/io/marg_data_io.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/vis_utils.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/nfr_mapper.cpp
+  )
+  target_link_libraries(basalt_internal PRIVATE rosbag apriltag)
+endif()
+
+# Mapper (独立于 shared-only): 眼镜 Android 也要 scanning 功能, opengv 跨编启用
+if(BASALT_WITH_MAPPER)
+  target_sources(
+    basalt_internal
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/vi_estimator/nfr_mapper.h
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/nfr_mapper.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/vi_estimator/online_sparse_mapper.cpp
   )
-  target_link_libraries(basalt_internal PRIVATE rosbag apriltag opengv)
-
+  target_link_libraries(basalt_internal PRIVATE opengv)
+  target_compile_definitions(basalt_internal PUBLIC BASALT_WITH_MAPPER)
 endif()
 
 add_library(basalt SHARED)
@@ -536,11 +549,12 @@ add_library(basalt_bridge SHARED
 )
 target_include_directories(basalt_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(basalt_bridge PRIVATE basalt_internal)
+# Explicitly 导出全部 C ABI symbols. Hidden visibility 会导致 Unity P/Invoke 找不到.
+# 若未来要做精细的 symbol 版本控制, 改用 __attribute__((visibility("default"))) + linker script.
 set_target_properties(basalt_bridge PROPERTIES
   OUTPUT_NAME "basalt_bridge"
-  C_VISIBILITY_PRESET hidden
-  CXX_VISIBILITY_PRESET hidden
-  VISIBILITY_INLINES_HIDDEN ON
+  C_VISIBILITY_PRESET default
+  CXX_VISIBILITY_PRESET default
 )
 
 if(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
