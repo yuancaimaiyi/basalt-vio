@@ -683,9 +683,52 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
     }
   }
 
-  if (Scalar(connected[0]) / (connected[0] + unconnected_obs[0].size()) < Scalar(config.vio_new_kf_keypoints_thresh) &&
-      frames_after_kf > config.vio_min_frames_after_kf)
-    take_kf = true;
+  // -------- KF 插入判据 --------
+  // 1. 共视比 (Basalt 原, 捕捉视角变化)
+  const Scalar feat_ratio =
+      Scalar(connected[0]) / (connected[0] + unconnected_obs[0].size());
+  bool want_kf = (feat_ratio < Scalar(config.vio_new_kf_keypoints_thresh));
+
+  // 2-4. 新增 OR 判据 (阈值 > 0 启用)
+  //   任一满足即标 want_kf, 最终还要通过 min_frames_after_kf 冷却
+  if (!kf_ids.empty()) {
+    int64_t last_kf_t = *kf_ids.rbegin();
+    SE3 T_w_i_last = getPoseStateWithLin(last_kf_t).getPose();
+    SE3 T_w_i_curr = getPoseStateWithLin(last_state_t_ns).getPose();
+    SE3 T_rel = T_w_i_last.inverse() * T_w_i_curr;
+
+    // 2. IMU 累积 rotation (文旅: 抬头看壁画; 户外: 快速甩头)
+    if (config.vio_kf_imu_rot_thresh_deg > 0) {
+      double rot_deg = T_rel.so3().log().norm() * 180.0 / M_PI;
+      if (rot_deg > config.vio_kf_imu_rot_thresh_deg) want_kf = true;
+    }
+    // 3. IMU 累积 translation (文旅: 凑近看展品; 户外: 远景走直线)
+    if (config.vio_kf_imu_trans_thresh_m > 0) {
+      if (T_rel.translation().norm() > config.vio_kf_imu_trans_thresh_m) want_kf = true;
+    }
+
+    // 4. 平均 feature 视差 (VINS-Mono 启发, 捕捉三角化精度需求)
+    if (config.vio_kf_parallax_thresh_px > 0) {
+      auto it_last_kf = prev_opt_flow_res.find(last_kf_t);
+      if (it_last_kf != prev_opt_flow_res.end()) {
+        const auto& last_kps = it_last_kf->second->keypoints[0];
+        const auto& curr_kps = opt_flow_meas->keypoints[0];
+        double sum_parallax = 0;
+        int n = 0;
+        for (const auto& [kp_id, curr_kp] : curr_kps) {
+          auto itlk = last_kps.find(kp_id);
+          if (itlk == last_kps.end()) continue;
+          Eigen::Vector2f d = curr_kp.translation() - itlk->second.translation();
+          sum_parallax += d.norm();
+          n++;
+        }
+        if (n > 0 && (sum_parallax / n) > config.vio_kf_parallax_thresh_px) want_kf = true;
+      }
+    }
+  }
+
+  // 冷却门: 距上个 KF 至少 min_frames_after_kf 帧
+  if (want_kf && frames_after_kf > config.vio_min_frames_after_kf) take_kf = true;
 
   if (config.vio_debug) {
     for (int i = 0; i < NUM_CAMS; i++) {

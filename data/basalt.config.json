@@ -93,6 +93,24 @@
         "config.vio_max_kfs": 7,
         "config.vio_min_frames_after_kf": 5,
         "config.vio_new_kf_keypoints_thresh": 0.7,
+
+        "__section_kf_fallback": "===== KF 补充 OR 判据 — 单共视比会漏插的三种场景兜底 =====",
+        "__notes_kf_fallback": [
+            "原共视比判据漏掉的场景:",
+            "  1. 纯旋转 (抬头看 / 快速甩头)   -> 共视比下降慢, 漏插导致大转角精度差",
+            "  2. 纯平移 (凑近看 / 远景直线)   -> 共视比变化小但三角化需新 KF",
+            "  3. 远景 feature 寿命长              -> 共视比虚高, 误判为'仍共视'",
+            "--- 调参速查 (阈值 > 0 启用, 0 禁用) ---",
+            "vio_kf_imu_rot_thresh_deg     : 自上个 KF 累积旋转超此 (度) 即插. 推荐 10 (文旅/AR), 15 (gentle)",
+            "vio_kf_imu_trans_thresh_m     : 自上个 KF 累积平移超此 (米) 即插. 推荐 0.3 (室内), 0.5 (户外)",
+            "vio_kf_parallax_thresh_px     : 共视 feature 平均视差超此 (像素) 即插. 推荐 15 (VINS-Mono 式)",
+            "默认 0: EuRoC 零回归; 产品场景按真实数据 ablation 调",
+            "任一条触发都走 vio_min_frames_after_kf 冷却门, 不会过密插入"
+        ],
+        "config.vio_kf_imu_rot_thresh_deg": 0.0,
+        "config.vio_kf_imu_trans_thresh_m": 0.0,
+        "config.vio_kf_parallax_thresh_px": 0.0,
+
         "config.vio_debug": false,
         "config.vio_extended_logging": false,
         "config.vio_obs_std_dev": 0.5,

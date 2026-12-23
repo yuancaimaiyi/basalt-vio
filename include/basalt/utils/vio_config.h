@@ -78,6 +78,18 @@ struct VioConfig {
   int vio_max_kfs;
   int vio_min_frames_after_kf;
   float vio_new_kf_keypoints_thresh;
+
+  // 补充 KF 选择判据 (2026-12-23). Basalt 默认只看共视比, 会漏掉:
+  //   - 抬头看壁画 (纯旋转, 共视比下降慢)
+  //   - 凑近看展品 (纯平移, 共视比变化小)
+  //   - 远景走直线 (远 feature 寿命长, 共视比虚高)
+  // 加 3 条 OR 判据 (阈值 > 0 启用, 0 禁用; 默认 0 保 EuRoC bit-exact).
+  //   rot_thresh_deg : 自上个 KF 累积旋转超此 (度) 即插
+  //   trans_thresh_m : 自上个 KF 累积平移超此 (米) 即插
+  //   parallax_thresh_px: 平均共视 feature 视差超此 (像素) 即插
+  double vio_kf_imu_rot_thresh_deg;
+  double vio_kf_imu_trans_thresh_m;
+  double vio_kf_parallax_thresh_px;
   bool vio_debug;
   bool vio_extended_logging;
 

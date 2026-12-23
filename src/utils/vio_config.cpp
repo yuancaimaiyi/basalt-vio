@@ -78,6 +78,11 @@ VioConfig::VioConfig() {
   vio_min_frames_after_kf = 5;
   vio_new_kf_keypoints_thresh = 0.7;
 
+  // 补充 KF 判据默认全关 (0 = 禁用, 保 EuRoC bit-exact). 文旅/golf 等场景可开.
+  vio_kf_imu_rot_thresh_deg = 0.0;
+  vio_kf_imu_trans_thresh_m = 0.0;
+  vio_kf_parallax_thresh_px = 0.0;
+
   vio_debug = false;
   vio_extended_logging = false;
   vio_obs_std_dev = 0.5;
@@ -313,6 +318,11 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
 
   // Gyro-驱动 outlier 剔除 (可选, soft-load)
   try { ar(CEREAL_NVP(config.optical_flow_gyro_reject_px)); } catch (...) {}
+
+  // KF 补充判据 (可选, soft-load, 默认 0 保 bit-exact)
+  try { ar(CEREAL_NVP(config.vio_kf_imu_rot_thresh_deg)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vio_kf_imu_trans_thresh_m)); } catch (...) {}
+  try { ar(CEREAL_NVP(config.vio_kf_parallax_thresh_px)); } catch (...) {}
 
   // Online Sparse Mapper (可选, soft-load)
   try { ar(CEREAL_NVP(config.mapper_online_enable_at_start)); } catch (...) {}
